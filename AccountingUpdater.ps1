@@ -1,4 +1,4 @@
-﻿# Accounting updater - pilot version for Windows PowerShell 5.1.
+# Accounting updater - pilot version for Windows PowerShell 5.1.
 # Run from a folder OUTSIDE the installed application. Do not put the ZIP there.
 # On the first run, use a test computer and a test database.
 # No database migration or automatic database restore is performed.
@@ -61,81 +61,38 @@ function Get-MorabaaServer([string]$InstallRoot) {
     return $name
 }
 function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
-    Add-Type -AssemblyName System.Net.Http
     $repo = 'zaidfahem/update'
-    Write-Host "GitHub repository: $repo"
-    $tag = (Read-Host 'Release tag (e.g. v7.1.0; Enter for latest on MAIN)').Trim()
+    Write-Host "Public GitHub repository: $repo"
+    $tag = (Read-Host 'Release tag (e.g. 684.5; Enter for latest on MAIN)').Trim()
     if ($Mode -eq 'BRANCH' -and -not $tag) { throw 'BRANCH requires the exact tag used on MAIN.' }
     $assetName = 'Morabaa7.zip'
-    $secret = Read-Host 'GitHub fine-grained token (Contents: Read-only, repo-specific)' -AsSecureString
-    if ($secret.Length -eq 0) { throw 'A token is required for private GitHub releases.' }
-    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
-    $plain = $null
-    $authClient = $null
-    $downloadClient = $null
-    $response = $null
-    try {
-        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-        $handler = New-Object System.Net.Http.HttpClientHandler
-        $handler.AllowAutoRedirect = $false
-        $authClient = New-Object System.Net.Http.HttpClient($handler)
-        $authClient.Timeout = [TimeSpan]::FromMinutes(60)
-        $authClient.DefaultRequestHeaders.UserAgent.ParseAdd('MorabaaUpdater/2.0')
-        $authClient.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $plain)
-        $authClient.DefaultRequestHeaders.Add('X-GitHub-Api-Version','2022-11-28')
-        $authClient.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
-        $api = "https://api.github.com/repos/$repo/releases"
-        $lookup = if ($tag) { "$api/tags/$([Uri]::EscapeDataString($tag))" } else { "$api/latest" }
-        $response = $authClient.GetAsync($lookup).GetAwaiter().GetResult()
-        if (-not $response.IsSuccessStatusCode) { throw "GitHub release lookup failed (HTTP $([int]$response.StatusCode)). Check repo, tag, token." }
-        $release = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-        $response.Dispose(); $response = $null
-        if ($release.draft -or $release.prerelease) { throw 'Draft and prerelease builds are not permitted.' }
-        $assets = @($release.assets | Where-Object { $_.name -ceq $assetName -and $_.state -eq 'uploaded' })
-        if ($assets.Count -ne 1) { throw "No unique uploaded asset named $assetName." }
-        $asset = $assets[0]
-        $expectedHash = ''
-        if ($asset.PSObject.Properties['digest'] -and $asset.digest -match '^sha256:([a-fA-F0-9]{64})$') {
-            $expectedHash = $Matches[1].ToUpperInvariant()
-        } else {
-            $expectedHash = (Ask 'Trusted SHA256 of release ZIP (64 hex characters)').ToUpperInvariant()
-            if ($expectedHash -notmatch '^[A-F0-9]{64}$') { throw 'Invalid SHA256.' }
-        }
-        Write-Host "GitHub release: $($release.tag_name); asset: $assetName; bytes: $($asset.size)"
-        Write-Host 'Use this exact tag on every branch computer.'
-        Confirm-Exact 'Verify the release tag and asset before downloading.' 'DOWNLOAD'
-        $authClient.DefaultRequestHeaders.Accept.Clear()
-        $authClient.DefaultRequestHeaders.Accept.ParseAdd('application/octet-stream')
-        $response = $authClient.GetAsync("$api/assets/$($asset.id)", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        if ([int]$response.StatusCode -eq 302) {
-            $destinationUri = $response.Headers.Location
-            if (-not $destinationUri -or -not $destinationUri.IsAbsoluteUri -or $destinationUri.Scheme -ne 'https') {
-                throw 'Invalid GitHub download redirect.'
-            }
-            $response.Dispose(); $response = $null
-            # Use a fresh client WITHOUT GitHub credentials for the signed asset URL.
-            $downloadHandler = New-Object System.Net.Http.HttpClientHandler
-            $downloadHandler.AllowAutoRedirect = $false
-            $downloadClient = New-Object System.Net.Http.HttpClient($downloadHandler)
-            $downloadClient.Timeout = [TimeSpan]::FromMinutes(60)
-            $response = $downloadClient.GetAsync($destinationUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        }
-        if ([int]$response.StatusCode -ne 200) { throw "GitHub asset download failed (HTTP $([int]$response.StatusCode))." }
-        $zipPath = Join-Path $WorkFolder 'github-update.zip'
-        $out = [IO.File]::Open($zipPath,[IO.FileMode]::CreateNew)
-        try { $response.Content.CopyToAsync($out).GetAwaiter().GetResult() } finally { $out.Dispose() }
-        if ((Get-Item -LiteralPath $zipPath).Length -ne [long]$asset.size) { throw 'GitHub asset size mismatch.' }
-        if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $expectedHash) { throw 'GitHub asset SHA256 mismatch.' }
-        Write-Host "Verified GitHub download: $($release.tag_name)" -ForegroundColor Green
-        return $zipPath
-    } finally {
-        if ($response) { $response.Dispose() }
-        if ($authClient) { $authClient.Dispose() }
-        if ($downloadClient) { $downloadClient.Dispose() }
-        $plain = $null
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-        $secret.Dispose()
+    $api = "https://api.github.com/repos/$repo/releases"
+    $lookup = if ($tag) { "$api/tags/$([Uri]::EscapeDataString($tag))" } else { "$api/latest" }
+    $headers = @{ 'Accept'='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28' }
+    $release = Invoke-RestMethod -Uri $lookup -Headers $headers -UserAgent 'MorabaaUpdater/3.0' -UseBasicParsing -TimeoutSec 60
+    if ($release.draft -or $release.prerelease) { throw 'Draft and prerelease builds are not permitted.' }
+    $assets = @($release.assets | Where-Object { $_.name -ceq $assetName -and $_.state -eq 'uploaded' })
+    if ($assets.Count -ne 1) { throw "No unique uploaded asset named $assetName." }
+    $asset = $assets[0]
+    if (-not $asset.PSObject.Properties['digest'] -or $asset.digest -notmatch '^sha256:([a-fA-F0-9]{64})$') {
+        throw 'The release asset is missing its SHA256 digest. Do not install an unverified update.'
     }
+    $expectedHash = $Matches[1].ToUpperInvariant()
+    $actualTag = [string]$release.tag_name
+    $downloadUrl = "https://github.com/$repo/releases/download/$([Uri]::EscapeDataString($actualTag))/$assetName"
+    Write-Host "GitHub release: $actualTag; asset: $assetName; bytes: $($asset.size)"
+    Write-Host 'Use this exact tag on every branch computer.'
+    Confirm-Exact 'Verify the release tag and asset before downloading.' 'DOWNLOAD'
+    $zipPath = Join-Path $WorkFolder 'github-update.zip'
+    $previousProgress = $ProgressPreference
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 3600
+    } finally { $ProgressPreference = $previousProgress }
+    if ((Get-Item -LiteralPath $zipPath).Length -ne [long]$asset.size) { throw 'GitHub asset size mismatch.' }
+    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $expectedHash) { throw 'GitHub asset SHA256 mismatch.' }
+    Write-Host "Verified GitHub download: $actualTag" -ForegroundColor Green
+    return $zipPath
 }
 function New-VerifiedSqlBackup([string]$InstallRoot) {
     Add-Type -AssemblyName System.Data
@@ -210,7 +167,7 @@ $work = $null
 $backup = $null
 $success = $false
 try {
-    Write-Host 'MORABAA 7 UPDATER - PILOT V3' -ForegroundColor Cyan
+    Write-Host 'MORABAA 7 UPDATER - PILOT V4 (PUBLIC)' -ForegroundColor Cyan
     Write-Host 'Run on a TEST computer first. Close the application on ALL client PCs before updating.'
     $exeName = 'Morabaa 7.exe'
     Write-Host "Looking for running process: $exeName"
