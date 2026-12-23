@@ -53,6 +53,151 @@ function Get-TargetProcesses([string]$Root, [string[]]$TargetExeNames) {
     } catch {}
     if ($ids.Count -gt 0) { Get-Process -Id ($ids | Sort-Object -Unique) -ErrorAction SilentlyContinue }
 }
+
+function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optional) {
+    while ($true) {
+        try { return & $Action }
+        catch {
+            if ($_.Exception.Data.Contains('RollbackIncomplete')) { throw }
+            Write-Warning "$Name failed: $($_.Exception.Message)"
+            $prompt = if ($Optional) { 'Enter = retry this step, 0 = skip this step' } else { 'Enter = retry this step, 0 = cancel update' }
+            do { $choice = (Read-Host $prompt).Trim() } while ($choice -ne '' -and $choice -ne '0')
+            if ($choice -eq '0') {
+                if ($Optional) { Write-Warning "$Name skipped by operator."; return }
+                throw
+            }
+        }
+    }
+}
+function Get-UpdateTarget([string]$Root, [string]$RelativePath) {
+    $path = [IO.Path]::GetFullPath((Join-Path $Root $RelativePath))
+    if ($path -ieq $Root -or -not (Test-Within $path $Root)) { throw "Unsafe file path: $RelativePath" }
+    return $path
+}
+function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Work, [string]$ConfigPath, [string[]]$TargetExes) {
+    Assert-PlainTree $Root
+    Assert-PlainTree $Payload
+    if (@(Get-TargetProcesses $Root $TargetExes).Count -gt 0) { throw 'Application has reopened. Close it before retrying.' }
+    $configHash = (Get-FileHash -LiteralPath $ConfigPath -Algorithm SHA256).Hash
+    $journal = Join-Path $Work ('rollback_' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $journal
+    $snapshotDir = Join-Path $journal 'original_files'
+    $null = New-Item -ItemType Directory -Path $snapshotDir
+    $plan = New-Object 'System.Collections.Generic.List[object]'
+    $dirs = New-Object 'System.Collections.Generic.List[object]'
+    $touched = New-Object 'System.Collections.Generic.List[object]'
+    $createdDirs = New-Object 'System.Collections.Generic.List[string]'
+
+    # Build a complete, verified rollback snapshot before changing live files.
+    foreach ($dir in @(Get-ChildItem -LiteralPath $Payload -Directory -Recurse -Force | Sort-Object { $_.FullName.Length })) {
+        $rel = $dir.FullName.Substring($Payload.Length).TrimStart('\')
+        $dest = Get-UpdateTarget $Root $rel
+        if (Test-Path -LiteralPath $dest -PathType Leaf) { throw "File blocks update directory: $dest" }
+        $dirs.Add([pscustomobject]@{ Relative=$rel; Destination=$dest; Existed=(Test-Path -LiteralPath $dest -PathType Container) })
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Payload -File -Recurse -Force)) {
+        $rel = $file.FullName.Substring($Payload.Length).TrimStart('\')
+        if ($rel -ieq 'ServerName.txt') { continue }
+        $dest = Get-UpdateTarget $Root $rel
+        if (Test-Path -LiteralPath $dest -PathType Container) { throw "Directory blocks update file: $dest" }
+        $old = Test-Path -LiteralPath $dest -PathType Leaf
+        $original = $null
+        $oldHash = $null
+        if ($old) {
+            $original = Get-UpdateTarget $snapshotDir $rel
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $original) -Force
+            Copy-Item -LiteralPath $dest -Destination $original -Force -ErrorAction Stop
+            $oldHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+            if ((Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash -ne $oldHash) {
+                throw "Rollback snapshot hash mismatch: $rel"
+            }
+        }
+        $plan.Add([pscustomobject]@{
+            Relative=$rel; Source=$file.FullName; Destination=$dest
+            Existed=$old; Original=$original; OriginalHash=$oldHash
+            NewHash=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        })
+    }
+    [pscustomobject]@{ InstallRoot=$Root; Files=$plan.ToArray(); Directories=$dirs.ToArray() } |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $journal 'manifest.json') -Encoding UTF8
+    Write-Host "Verified rollback snapshot: $journal" -ForegroundColor Cyan
+    if (@(Get-TargetProcesses $Root $TargetExes).Count -gt 0) { throw 'Application has reopened. No files changed.' }
+    try {
+        foreach ($dir in $dirs) {
+            if (-not $dir.Existed) {
+                if (Test-Path -LiteralPath $dir.Destination) { throw "Unexpected directory appeared: $($dir.Destination)" }
+                $null = New-Item -ItemType Directory -Path $dir.Destination -ErrorAction Stop
+                $createdDirs.Add($dir.Destination)
+            }
+        }
+        foreach ($entry in $plan) {
+            if ($entry.Existed) {
+                if (-not (Test-Path -LiteralPath $entry.Destination -PathType Leaf) -or
+                    (Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash -ne $entry.OriginalHash) {
+                    throw "Original file changed since snapshot: $($entry.Relative)"
+                }
+            } elseif (Test-Path -LiteralPath $entry.Destination) { throw "Unexpected file appeared: $($entry.Relative)" }
+            $touched.Add($entry) # Include partial writes in rollback.
+            Copy-Item -LiteralPath $entry.Source -Destination $entry.Destination -Force -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash -ne $entry.NewHash) {
+                throw "Updated file hash mismatch: $($entry.Relative)"
+            }
+        }
+        if ((Get-FileHash -LiteralPath $ConfigPath -Algorithm SHA256).Hash -ne $configHash) {
+            throw 'ServerName.txt changed unexpectedly during update.'
+        }
+        foreach ($entry in $plan) {
+            if ((Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash -ne $entry.NewHash) {
+                throw "Final file verification failed: $($entry.Relative)"
+            }
+        }
+    } catch {
+        $updateError = $_.Exception.Message
+        Write-Warning "File update interrupted: $updateError. Restoring previous files..."
+        $errors = New-Object 'System.Collections.Generic.List[string]'
+        for ($i = $touched.Count - 1; $i -ge 0; $i--) {
+            $entry = $touched[$i]
+            try {
+                $dest = Get-UpdateTarget $Root $entry.Relative
+                if ($dest -ine $entry.Destination) { throw 'Rollback path changed.' }
+                if (Test-Path -LiteralPath $dest) {
+                    $item = Get-Item -LiteralPath $dest -Force
+                    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe rollback destination.' }
+                }
+                if ($entry.Existed) {
+                    if ((Get-FileHash -LiteralPath $entry.Original -Algorithm SHA256).Hash -ne $entry.OriginalHash) { throw 'Rollback backup hash mismatch.' }
+                    Copy-Item -LiteralPath $entry.Original -Destination $dest -Force -ErrorAction Stop
+                    if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $entry.OriginalHash) { throw 'Restored file hash mismatch.' }
+                } elseif (Test-Path -LiteralPath $dest -PathType Leaf) {
+                    Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
+                    if (Test-Path -LiteralPath $dest) { throw 'New file was not removed.' }
+                }
+            } catch { $errors.Add("$($entry.Relative): $($_.Exception.Message)") }
+        }
+        for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
+            try {
+                $dirPath = $createdDirs[$i]
+                if (-not (Test-Within $dirPath $Root) -or $dirPath -ieq $Root) { throw 'Unsafe directory path.' }
+                if (Test-Path -LiteralPath $dirPath -PathType Container) {
+                    $item = Get-Item -LiteralPath $dirPath -Force
+                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point.' }
+                    if (@(Get-ChildItem -LiteralPath $dirPath -Force).Count -eq 0) {
+                        Remove-Item -LiteralPath $dirPath -Force -ErrorAction Stop
+                    }
+                }
+            } catch { $errors.Add("$($createdDirs[$i]): $($_.Exception.Message)") }
+        }
+        if ($errors.Count -gt 0) {
+            $ex = New-Object System.Exception("ROLLBACK INCOMPLETE. Do not run Morabaa. Recovery files: $journal. Errors: $($errors -join '; ')")
+            $ex.Data['RollbackIncomplete'] = $true
+            throw $ex
+        }
+        Write-Host 'Rollback complete. Previously overwritten files restored and newly added files removed.' -ForegroundColor Green
+        throw "File update failed and was rolled back: $updateError"
+    }
+    Write-Host 'All updated files verified successfully.' -ForegroundColor Green
+}
+
 function Find-MorabaaExe([string]$ExeName) {
     $processName = [IO.Path]::GetFileNameWithoutExtension($ExeName)
     $paths = @()
@@ -184,6 +329,7 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
             }
         }
 
+        if ($attempt -ge 3 -or $exitCode -in @(22,33,36,23)) { throw "Download interrupted (curl code $exitCode). Partial ZIP retained for retry." }
         Write-Host "Download interrupted (code $exitCode). Retrying & resuming in 5 seconds (attempt $attempt)..." -ForegroundColor Yellow
         Start-Sleep -Seconds 5
     }
@@ -271,9 +417,9 @@ function Clear-SuccessTemp([string]$WorkFolder, [string]$ZipPath) {
                 -not ($zip.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 Remove-Item -LiteralPath $zip.FullName -Force -ErrorAction Stop
                 Write-Host 'Downloaded ZIP cleaned.' -ForegroundColor Cyan
-            } else { Write-Warning 'ZIP path did not pass the cleanup safety checks. Left untouched.' }
+            } else { throw 'ZIP path did not pass the cleanup safety checks. Left untouched.' }
         }
-    } catch { Write-Warning "Could not remove downloaded ZIP: $($_.Exception.Message)" }
+    } catch { throw "Could not remove downloaded ZIP: $($_.Exception.Message)" }
     # Remove the unique extraction/staging directory created by this run.
     try {
         if ($WorkFolder -and (Test-Path -LiteralPath $WorkFolder -PathType Container)) {
@@ -286,7 +432,7 @@ function Clear-SuccessTemp([string]$WorkFolder, [string]$ZipPath) {
             Remove-Item -LiteralPath $folder.FullName -Recurse -Force -ErrorAction Stop
             Write-Host 'Temporary extraction and staging files cleaned.' -ForegroundColor Cyan
         }
-    } catch { Write-Warning "Could not clean temporary workspace: $($_.Exception.Message)" }
+    } catch { throw "Could not clean temporary workspace: $($_.Exception.Message)" }
 }
 function Start-UpdatedMorabaa([string]$ExePath, [string]$InstallRoot) {
     try {
@@ -297,7 +443,7 @@ function Start-UpdatedMorabaa([string]$ExePath, [string]$InstallRoot) {
         }
         $app = Start-Process -FilePath $ExePath -WorkingDirectory $InstallRoot -PassThru -ErrorAction Stop
         Write-Host "Morabaa launched (PID: $($app.Id)). Please verify it opens correctly." -ForegroundColor Green
-    } catch { Write-Warning "Files were updated successfully, but automatic launch failed: $($_.Exception.Message). Open Morabaa manually." }
+    } catch { throw "Files were updated successfully, but automatic launch failed: $($_.Exception.Message). Open Morabaa manually if you skip this step." }
 }
 
 $previous = $null
@@ -307,38 +453,52 @@ $backup = $null
 $zip = $null
 $success = $false
 try {
-    Write-Host 'MORABAA 7 UPDATER - FAST MODE' -ForegroundColor Cyan
+    Write-Host 'MORABAA 7 UPDATER - FAST MODE / RETRY + ROLLBACK' -ForegroundColor Cyan
     $exeName = 'Morabaa 7.exe'
-    $exePath = Find-MorabaaExe $exeName
-    $root = Split-Path -Parent $exePath
-    $parent = Split-Path -Parent $root
-    if (-not $parent -or (Test-Within $root $env:windir) -or
-        $root -ieq $env:ProgramFiles -or $root -ieq ${env:ProgramFiles(x86)} -or
-        $root -ieq $env:USERPROFILE -or $root -ieq $env:PUBLIC -or
-        $root -ieq $env:ProgramData -or $root -ieq $env:LOCALAPPDATA -or
-        $root -ieq $env:APPDATA -or (Test-Within $PSScriptRoot $root)) {
+    $installation = Invoke-UpdateStep 'Find installation' {
+        $candidateExe = Find-MorabaaExe $exeName
+        $candidateRoot = Split-Path -Parent $candidateExe
+    $parent = Split-Path -Parent $candidateRoot
+    if (-not $parent -or (Test-Within $candidateRoot $env:windir) -or
+        $candidateRoot -ieq $env:ProgramFiles -or $candidateRoot -ieq ${env:ProgramFiles(x86)} -or
+        $candidateRoot -ieq $env:USERPROFILE -or $candidateRoot -ieq $env:PUBLIC -or
+        $candidateRoot -ieq $env:ProgramData -or $candidateRoot -ieq $env:LOCALAPPDATA -or
+        $candidateRoot -ieq $env:APPDATA -or (Test-Within $PSScriptRoot $candidateRoot)) {
         throw 'Unsafe install folder, or updater is inside the app folder. Move updater outside it.'
     }
-    $null = Get-MorabaaServer $root
+    $null = Get-MorabaaServer $candidateRoot
+        [pscustomobject]@{ Exe=$candidateExe; Root=$candidateRoot }
+
+    }
+    $exePath = $installation.Exe
+    $root = $installation.Root
     $configPath = Join-Path $root 'ServerName.txt'
 
+    $mode = Invoke-UpdateStep 'Choose PC type' {
     $modeInput = (Read-Host 'PC Type: Press Enter for MAIN, or type 0 for BRANCH').Trim()
     if ([string]::IsNullOrWhiteSpace($modeInput)) {
-        $mode = 'MAIN'
+        $selectedMode = 'MAIN'
         Write-Host 'Selected: MAIN (SQL backup + ZIP old folder + update files)' -ForegroundColor Green
     } elseif ($modeInput -eq '0') {
-        $mode = 'BRANCH'
-        Write-Host 'Selected: BRANCH (update files only)' -ForegroundColor Green
+        $selectedMode = 'BRANCH'
+        Write-Host 'Selected: BRANCH (file rollback snapshot + update files)' -ForegroundColor Green
     } else {
         throw 'Invalid choice. Press Enter for MAIN or type 0 for BRANCH.'
     }
 
-    $work = Join-Path ([IO.Path]::GetTempPath()) ('AccountingUpdate_' + [Guid]::NewGuid().ToString('N'))
-    $null = New-Item -ItemType Directory -Path $work
-    $zip = Get-GitHubZip $work $mode
+        $selectedMode
+    }
 
+    $work = Invoke-UpdateStep 'Create temporary workspace' {
+        $folder = Join-Path ([IO.Path]::GetTempPath()) ('AccountingUpdate_' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $folder
+        $folder
+    }
+    $zip = Invoke-UpdateStep 'Download and verify update' { Get-GitHubZip $work $mode }
+
+    $payload = Invoke-UpdateStep 'Extract and validate ZIP' {
     Write-Host 'Extracting update package...' -ForegroundColor Cyan
-    $extract = Join-Path $work 'extracted'
+    $extract = Join-Path $work ('extracted_' + [Guid]::NewGuid().ToString('N'))
     Expand-Archive -LiteralPath $zip -DestinationPath $extract
     Assert-PlainTree $extract
     $exeMatches = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Force | Where-Object { $_.Name -ieq $exeName })
@@ -353,10 +513,14 @@ try {
         $cursor = $entries[0].FullName
     }
 
+        $payload
+    }
+
     # Build list of ONLY the .exe files present in the update package (leaves unrelated services like Agent alone)
     $payloadExes = @(Get-ChildItem -LiteralPath $payload -Recurse -File -Filter '*.exe' -Force | ForEach-Object { $_.Name } | Sort-Object -Unique)
     if ($payloadExes -notcontains $exeName) { $payloadExes += $exeName }
 
+    Invoke-UpdateStep 'Close program processes' {
     # 1. Request graceful closure first and wait up to 10 seconds
     $running = @(Get-TargetProcesses $root $payloadExes)
     foreach ($p in $running) {
@@ -388,59 +552,49 @@ try {
         throw "Target applications still running from install folder: $names"
     }
 
+    }
+
     if ($mode -eq 'MAIN') {
         $appVersion = Get-MorabaaVersion $exePath
         if ($appVersion) {
             Write-Host "Detected current Morabaa version: $appVersion" -ForegroundColor Cyan
         }
-        $backup = New-VerifiedSqlBackup $root $appVersion
+        $backup = Invoke-UpdateStep 'SQL backup (re-enter password on retry)' { New-VerifiedSqlBackup $root $appVersion }
 
+        $previous = Invoke-UpdateStep 'Archive previous application folder' {
         # Compress existing app folder BEFORE overwriting files (excluding Agent4)
         $driveRoot = [IO.Path]::GetPathRoot($root)
         $backupFolder = Join-Path $driveRoot 'Backup Before Update'
         if (-not (Test-Path -LiteralPath $backupFolder -PathType Container)) {
             $null = New-Item -ItemType Directory -Path $backupFolder -Force
         }
-        $tag = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $tag = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + [Guid]::NewGuid().ToString('N').Substring(0,8)
         $base = Split-Path -Leaf $root
         $verTag = if ($appVersion) { "_v$appVersion" } else { '' }
         $previousZip = Join-Path $backupFolder ($base + $verTag + '_before_' + $tag + '.zip')
         Write-Host "Compressing current app folder (excluding Agent4) to: $previousZip..." -ForegroundColor Cyan
-        $zipStage = Join-Path $work 'backup_stage'
+        $zipStage = Join-Path $work ('backup_stage_' + [Guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $zipStage -Force
         & robocopy.exe $root $zipStage /E /COPY:DAT /DCOPY:DAT /XD "Agent4" /R:1 /W:1 /XJ /NP /NFL /NDL | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "Backup staging robocopy failed (code $LASTEXITCODE)." }
         Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $previousZip -Force
-        $previous = $previousZip
         Write-Host "Old files archived: $previousZip" -ForegroundColor Green
+        $previousZip
+        }
     } else {
-        Write-Host 'BRANCH mode: Skipping SQL backup and folder compression.' -ForegroundColor Cyan
+        Write-Host 'BRANCH mode: Skipping SQL backup and full folder ZIP; keeping verified rollback copies of all affected files.' -ForegroundColor Cyan
     }
 
-    # Replace files directly inside the existing folder while preserving ServerName.txt
-    Assert-PlainTree $root
-    $savedServerName = Get-Content -LiteralPath $configPath -Raw
-    Write-Host "Updating files directly inside: $root..." -ForegroundColor Cyan
-    Invoke-FileCopy $payload $root -Overlay
-    [IO.File]::WriteAllText($configPath, $savedServerName)
-
-    # Verify updated files were copied correctly
-    foreach ($f in Get-ChildItem -LiteralPath $payload -Recurse -File -Force) {
-        $rel = $f.FullName.Substring($payload.Length).TrimStart('\')
-        if ($rel -ieq 'ServerName.txt') { continue }
-        $dest = Join-Path $root $rel
-        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Missing updated file: $rel" }
-        if ((Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $dest).Hash) {
-            throw "Updated file hash mismatch: $rel"
-        }
+    Invoke-UpdateStep 'Update files (with automatic rollback)' {
+        Invoke-TransactionalUpdate $payload $root $work $configPath $payloadExes
     }
 
     $success = $true
     Write-Host 'Update completed successfully!' -ForegroundColor Green
     if ($previous) { Write-Host "Old files backup (ZIP): $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
-    Clear-SuccessTemp $work $zip
-    Start-UpdatedMorabaa $exePath $root
+    Invoke-UpdateStep 'Clean temporary files' { Clear-SuccessTemp $work $zip } -Optional
+    Invoke-UpdateStep 'Start Morabaa' { Start-UpdatedMorabaa $exePath $root } -Optional
 } catch {
     Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
     if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
