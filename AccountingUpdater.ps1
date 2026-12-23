@@ -62,13 +62,11 @@ function Get-MorabaaServer([string]$InstallRoot) {
 }
 function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
     Add-Type -AssemblyName System.Net.Http
-    $repo = Ask 'Private GitHub repository (owner/Morabaa-Updates)'
-    if ($repo -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$') { throw 'Enter owner/repository only.' }
+    $repo = 'zaidfahem/update'
+    Write-Host "GitHub repository: $repo"
     $tag = (Read-Host 'Release tag (e.g. v7.1.0; Enter for latest on MAIN)').Trim()
     if ($Mode -eq 'BRANCH' -and -not $tag) { throw 'BRANCH requires the exact tag used on MAIN.' }
-    $assetName = (Read-Host 'Release ZIP asset name (Enter for Morabaa7.zip)').Trim()
-    if (-not $assetName) { $assetName = 'Morabaa7.zip' }
-    if ($assetName -notmatch '^[^\\/:*?"<>|]+\.zip$') { throw 'Enter a ZIP asset filename only.' }
+    $assetName = 'Morabaa7.zip'
     $secret = Read-Host 'GitHub fine-grained token (Contents: Read-only, repo-specific)' -AsSecureString
     if ($secret.Length -eq 0) { throw 'A token is required for private GitHub releases.' }
     $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
@@ -212,7 +210,7 @@ $work = $null
 $backup = $null
 $success = $false
 try {
-    Write-Host 'MORABAA 7 UPDATER - PILOT V2' -ForegroundColor Cyan
+    Write-Host 'MORABAA 7 UPDATER - PILOT V3' -ForegroundColor Cyan
     Write-Host 'Run on a TEST computer first. Close the application on ALL client PCs before updating.'
     $exeName = 'Morabaa 7.exe'
     Write-Host "Looking for running process: $exeName"
@@ -239,7 +237,8 @@ try {
     if ($mode -notin @('MAIN','BRANCH')) { throw 'Choose MAIN or BRANCH.' }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('AccountingUpdate_' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $work
-    $choice = Ask 'Update package: LOCAL, GITHUB (private Release) or HTTPS (direct URL)'
+    $choice = (Read-Host 'Update source: Enter for GITHUB, or type LOCAL/HTTPS').Trim()
+    if (-not $choice) { $choice = 'GITHUB' }
     if ($choice -ieq 'LOCAL') {
         $zip = (Ask 'Full path to ZIP').Trim('"')
         $zip = (Get-Item -LiteralPath $zip).FullName
