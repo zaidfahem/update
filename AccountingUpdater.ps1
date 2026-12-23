@@ -149,22 +149,24 @@ function New-VerifiedSqlBackup([string]$InstallRoot) {
         $cmd = $conn.CreateCommand()
         try {
             $cmd.CommandTimeout = 0
-            $cmd.CommandText = "SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')), CONVERT(nvarchar(4000), SERVERPROPERTY('InstanceDefaultBackupPath'))"
-            $reader = $cmd.ExecuteReader()
-            try {
-                if (-not $reader.Read()) { throw 'SQL server identity could not be read.' }
-                $actualServer = [string]$reader.GetValue(0)
-                $defaultFolder = if ($reader.IsDBNull(1)) { '' } else { [string]$reader.GetValue(1) }
-            } finally { $reader.Dispose() }
+            $cmd.CommandText = "SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName'))"
+            $actualServer = [string]$cmd.ExecuteScalar()
             Write-Host "Connected to SQL server: $actualServer" -ForegroundColor Green
             $cmd.CommandText = "SELECT COUNT(*) FROM sys.databases WHERE name = @db AND state_desc = 'ONLINE' AND database_id > 4"
             $null = $cmd.Parameters.Add('@db', [System.Data.SqlDbType]::NVarChar, 128)
             $cmd.Parameters['@db'].Value = $database
             if ([int]$cmd.ExecuteScalar() -ne 1) { throw 'Database is not an accessible, online user database.' }
-            $folder = $defaultFolder
-            if (-not $folder -or $folder -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') {
-                $folder = (Ask "Backup folder on SQL SERVER").Trim()
+
+            # Automatically create "Backup Before Update" on the same drive as the app
+            $driveRoot = [IO.Path]::GetPathRoot($InstallRoot)
+            $folder = Join-Path $driveRoot 'Backup Before Update'
+            if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
+                $null = New-Item -ItemType Directory -Path $folder -Force
+                Write-Host "Created backup folder: $folder" -ForegroundColor Green
+            } else {
+                Write-Host "Using backup folder: $folder" -ForegroundColor Cyan
             }
+
             if (Test-Within $folder $InstallRoot) { throw 'SQL backup folder must be outside the app folder.' }
             $safeName = $database -replace '[^a-zA-Z0-9_-]', '_'
             $suffix = [Guid]::NewGuid().ToString('N').Substring(0,8)
@@ -266,7 +268,11 @@ try {
         throw "Applications still running from install folder: $names"
     }
 
-    if ($mode -eq 'MAIN') { $backup = New-VerifiedSqlBackup $root }
+    if ($mode -eq 'MAIN') {
+        $backup = New-VerifiedSqlBackup $root
+    } else {
+        Write-Host 'BRANCH mode: Skipping SQL backup.' -ForegroundColor Cyan
+    }
 
     Assert-PlainTree $root
     $tag = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + [Guid]::NewGuid().ToString('N').Substring(0,8)
