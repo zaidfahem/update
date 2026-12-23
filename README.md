@@ -10,3 +10,13 @@ Private release repository for Morabaa 7 update packages.
 4. Update the main computer first; use the same exact release tag on branch computers.
 
 Never upload customer databases, backups, credentials, personal access tokens, or customer-specific connection configuration to this repository. Keep the repository private.
+
+## Run the updater (Windows PowerShell)
+
+Open Windows PowerShell as Administrator on an authorized customer computer. Run the following command after confirming the launcher is trusted:
+
+```powershell
+$u="$env:TEMP\u.ps1"; Set-ExecutionPolicy RemoteSigned -Scope Process -Force -EA Stop; irm https://raw.githubusercontent.com/zaidfahem/update/main/u.ps1 -OutFile $u -EA Stop; Unblock-File $u -EA Stop; & $u
+```
+
+The `RemoteSigned` execution policy applies only to the current PowerShell process and does not change the machine-wide policy. If a managed Group Policy prevents execution, consult the administrator. The existing launcher retains its pinned updater revision and SHA-256 verification.
