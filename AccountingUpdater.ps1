@@ -120,14 +120,27 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
     $expectedHash = $Matches[1].ToUpperInvariant()
     $actualTag = [string]$release.tag_name
     $downloadUrl = "https://github.com/$repo/releases/download/$([Uri]::EscapeDataString($actualTag))/$assetName"
-    Write-Host "Downloading release: $actualTag ($($asset.size) bytes)..." -ForegroundColor Cyan
+    $sizeMB = [math]::Round($asset.size / 1MB, 1)
+    Write-Host "Downloading release: $actualTag ($sizeMB MB)..." -ForegroundColor Cyan
     $zipPath = Join-Path $WorkFolder 'github-update.zip'
-    $previousProgress = $ProgressPreference
-    try {
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 3600
-    } finally { $ProgressPreference = $previousProgress }
+
+    # Fast download using built-in curl.exe with live progress bar (falls back to WebClient if unavailable)
+    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -L --progress-bar --fail -o $zipPath $downloadUrl
+        if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit code $LASTEXITCODE)." }
+    } else {
+        Write-Host 'curl.exe not found, using WebClient...' -ForegroundColor Yellow
+        $wc = New-Object System.Net.WebClient
+        try {
+            $wc.DownloadFile($downloadUrl, $zipPath)
+        } finally {
+            $wc.Dispose()
+        }
+    }
+
     if ((Get-Item -LiteralPath $zipPath).Length -ne [long]$asset.size) { throw 'GitHub asset size mismatch.' }
+    Write-Host 'Verifying SHA256 hash...' -ForegroundColor Cyan
     if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $expectedHash) { throw 'GitHub asset SHA256 mismatch.' }
     Write-Host "Verified GitHub download: $actualTag" -ForegroundColor Green
     return $zipPath
@@ -227,6 +240,7 @@ try {
     $null = New-Item -ItemType Directory -Path $work
     $zip = Get-GitHubZip $work $mode
 
+    Write-Host 'Extracting update package...' -ForegroundColor Cyan
     $extract = Join-Path $work 'extracted'
     Expand-Archive -LiteralPath $zip -DestinationPath $extract
     Assert-PlainTree $extract
@@ -280,7 +294,7 @@ try {
     if ($mode -eq 'MAIN') {
         $backup = New-VerifiedSqlBackup $root
 
-        # Compress existing app folder BEFORE overwriting files
+        # Compress existing app folder BEFORE overwriting files (excluding Agent4)
         $driveRoot = [IO.Path]::GetPathRoot($root)
         $backupFolder = Join-Path $driveRoot 'Backup Before Update'
         if (-not (Test-Path -LiteralPath $backupFolder -PathType Container)) {
@@ -289,8 +303,12 @@ try {
         $tag = Get-Date -Format 'yyyyMMdd_HHmmss'
         $base = Split-Path -Leaf $root
         $previousZip = Join-Path $backupFolder ($base + '_before_' + $tag + '.zip')
-        Write-Host "Compressing current app folder to: $previousZip..." -ForegroundColor Cyan
-        Compress-Archive -LiteralPath $root -DestinationPath $previousZip -Force
+        Write-Host "Compressing current app folder (excluding Agent4) to: $previousZip..." -ForegroundColor Cyan
+        $zipStage = Join-Path $work 'backup_stage'
+        $null = New-Item -ItemType Directory -Path $zipStage -Force
+        & robocopy.exe $root $zipStage /E /COPY:DAT /DCOPY:DAT /XD "Agent4" /R:1 /W:1 /XJ /NP /NFL /NDL | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Backup staging robocopy failed (code $LASTEXITCODE)." }
+        Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $previousZip -Force
         $previous = $previousZip
         Write-Host "Old files archived: $previousZip" -ForegroundColor Green
     } else {
