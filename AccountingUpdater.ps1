@@ -39,12 +39,54 @@ function Invoke-FileCopy([string]$Source, [string]$Destination, [switch]$Overlay
     if ($LASTEXITCODE -ge 8) { throw "Robocopy failed (code $LASTEXITCODE)." }
 }
 function Get-AppProcesses([string]$Root) {
-    @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-        try {
-            $p = $_.Path
-            $p -and (Test-Within $p $Root)
-        } catch { $false }
-    })
+    $ids = @()
+    foreach ($proc in Get-Process -ErrorAction SilentlyContinue) {
+        try { if ($proc.Path -and (Test-Within $proc.Path $Root)) { $ids += $proc.Id } } catch {}
+    }
+    try {
+        foreach ($proc in Get-CimInstance -ClassName Win32_Process -ErrorAction Stop) {
+            if ($proc.ExecutablePath -and (Test-Within $proc.ExecutablePath $Root)) {
+                $ids += [int]$proc.ProcessId
+            }
+        }
+    } catch {}
+    if ($ids.Count -gt 0) { Get-Process -Id ($ids | Sort-Object -Unique) -ErrorAction SilentlyContinue }
+}
+function Find-MorabaaExe([string]$ExeName) {
+    $processName = [IO.Path]::GetFileNameWithoutExtension($ExeName)
+    $paths = @()
+    foreach ($proc in Get-Process -Name $processName -ErrorAction SilentlyContinue) {
+        try { if ($proc.Path) { $paths += $proc.Path } } catch {}
+    }
+    try {
+        foreach ($proc in Get-CimInstance -ClassName Win32_Process -Filter "Name = '$ExeName'" -ErrorAction Stop) {
+            if ($proc.ExecutablePath) { $paths += $proc.ExecutablePath }
+        }
+    } catch {}
+    $paths = @($paths | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and ([IO.Path]::GetFileName($_) -ieq $ExeName) } | Sort-Object -Unique)
+    if ($paths.Count -eq 1) {
+        Write-Host "Automatically detected: $($paths[0])" -ForegroundColor Green
+        return $paths[0]
+    }
+    if ($paths.Count -gt 1) {
+        Write-Host 'Multiple running installations found:'
+        for ($i=0; $i -lt $paths.Count; $i++) { Write-Host "  $($i+1). $($paths[$i])" }
+        $selection = Ask 'Enter the correct installation number, or type the full path'
+        $index = 0
+        if ([int]::TryParse($selection,[ref]$index) -and $index -ge 1 -and $index -le $paths.Count) {
+            return $paths[$index-1]
+        }
+        $typed = $selection.Trim('"')
+    } else {
+        Write-Host 'The running app could not be detected. You can select its installation manually.' -ForegroundColor Yellow
+        Write-Host 'Use Task Manager > Details > Open file location, or shortcut > Properties > Target.'
+        $typed = (Ask "Paste the full path to $ExeName or its installation folder").Trim('"')
+    }
+    if (-not [IO.Path]::IsPathRooted($typed)) { throw 'Enter an absolute path.' }
+    $item = Get-Item -LiteralPath $typed -Force
+    if ($item.PSIsContainer) { $item = Get-Item -LiteralPath (Join-Path $item.FullName $ExeName) -Force }
+    if ($item.PSIsContainer -or $item.Name -ine $ExeName) { throw "The selected path must contain $ExeName." }
+    return $item.FullName
 }
 function Get-MorabaaServer([string]$InstallRoot) {
     $config = Join-Path $InstallRoot 'ServerName.txt'
@@ -167,16 +209,14 @@ $work = $null
 $backup = $null
 $success = $false
 try {
-    Write-Host 'MORABAA 7 UPDATER - PILOT V4 (PUBLIC)' -ForegroundColor Cyan
+    Write-Host 'MORABAA 7 UPDATER - PILOT V5 (PUBLIC)' -ForegroundColor Cyan
     Write-Host 'Run on a TEST computer first. Close the application on ALL client PCs before updating.'
     $exeName = 'Morabaa 7.exe'
     Write-Host "Looking for running process: $exeName"
     $processName = [IO.Path]::GetFileNameWithoutExtension($exeName)
-    $running = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.Path })
-    $paths = @($running | ForEach-Object { $_.Path } | Sort-Object -Unique)
-    if ($paths.Count -ne 1) { throw 'Could not identify a unique running EXE. Open the app and run the updater with appropriate privileges.' }
-    $exePath = $paths[0]
+    $exePath = Find-MorabaaExe $exeName
     $root = Split-Path -Parent $exePath
+    $running = @(Get-AppProcesses $root | Where-Object { $_.ProcessName -ieq $processName })
     $parent = Split-Path -Parent $root
     if (-not $parent -or (Test-Within $root $env:windir) -or
         $root -ieq $env:ProgramFiles -or $root -ieq ${env:ProgramFiles(x86)} -or
