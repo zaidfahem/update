@@ -188,6 +188,7 @@ $previous = $null
 $root = $null
 $work = $null
 $backup = $null
+$stoppedServices = @()
 $success = $false
 try {
     Write-Host 'MORABAA 7 UPDATER - FAST MODE' -ForegroundColor Cyan
@@ -245,7 +246,25 @@ try {
         }
     }
 
-    # 2. Force close any remaining processes running from the install folder
+    # 2. Stop any Windows Services running from the install folder
+    try {
+        $allServices = Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue
+        foreach ($svc in $allServices) {
+            if ($svc.PathName) {
+                $cleanPath = $svc.PathName.Trim('"')
+                if ($cleanPath -match '^([A-Za-z]:\\[^"]+?\.exe)') {
+                    $svcExe = $Matches[1]
+                    if ((Test-Within $svcExe $root) -and ($svc.State -eq 'Running')) {
+                        Write-Host "  Stopping service: $($svc.Name)..." -ForegroundColor Yellow
+                        Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                        $stoppedServices += $svc.Name
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    # 3. Force close any remaining processes running from the install folder
     $stillRunning = @(Get-AppProcesses $root)
     if ($stillRunning.Count -gt 0) {
         Write-Host "Closing remaining processes forcefully..." -ForegroundColor Yellow
@@ -260,7 +279,7 @@ try {
         Start-Sleep -Seconds 2
     }
 
-    # 3. Verify and report exact process names if anything is still running
+    # 4. Verify and report exact process names if anything is still running
     $finalCheck = @(Get-AppProcesses $root)
     if ($finalCheck.Count -gt 0) {
         $names = ($finalCheck | ForEach-Object { "$($_.ProcessName) (PID: $($_.Id))" }) -join ', '
@@ -309,6 +328,11 @@ try {
     Write-Host 'Update completed successfully!' -ForegroundColor Green
     if ($previous) { Write-Host "Old files backup (ZIP): $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
+
+    foreach ($svcName in $stoppedServices) {
+        Write-Host "Restarting service: $svcName..." -ForegroundColor Cyan
+        Start-Service -Name $svcName -ErrorAction SilentlyContinue
+    }
 } catch {
     Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
     if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
