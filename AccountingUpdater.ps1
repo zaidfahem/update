@@ -258,7 +258,195 @@ function Get-MorabaaVersion([string]$ExePath) {
     } catch {}
     return ''
 }
-function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
+
+function Test-PrivateIPv4([System.Net.IPAddress]$Address) {
+    if ($Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $b = $Address.GetAddressBytes()
+    return ($b[0] -eq 10 -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168))
+}
+function Get-LanServerName([string]$ServerValue) {
+    $name = $ServerValue.Trim()
+    if ($name.StartsWith('tcp:', [StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring(4) }
+    $name = ($name -split '[\\,]',2)[0].Trim()
+    if ($name -in @('.', '(local)', 'localhost') -or
+        $name -notmatch '^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$') { return $null }
+    return $name
+}
+function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize, [string]$ExpectedHash) {
+    $partial = $null
+    try {
+        $serverName = Get-LanServerName (Get-MorabaaServer $InstallRoot)
+        if (-not $serverName) { Write-Host 'No LAN hostname in ServerName.txt. Using GitHub.'; return $false }
+        $address = @([System.Net.Dns]::GetHostAddresses($serverName) | Where-Object { Test-PrivateIPv4 $_ } | Select-Object -First 1)
+        if ($address.Count -eq 0) { throw 'Configured server did not resolve to a private IPv4 address.' }
+        $ip = $address[0].ToString()
+        $fileName = [IO.Path]::GetFileName($ZipPath)
+        if ($fileName -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.zip$') { throw 'Unexpected cache filename.' }
+        $cache = Get-Item -LiteralPath (Split-Path -Parent $ZipPath) -Force
+        if (-not $cache.PSIsContainer -or ($cache.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe LAN destination.' }
+        $partial = Join-Path $cache.FullName ('LAN_' + [Guid]::NewGuid().ToString('N') + '.part')
+        $uri = "http://$($serverName):8765/morabaa-updates/$fileName"
+        Write-Host "Checking ONLY the configured server: $serverName ($ip)" -ForegroundColor Cyan
+        $curl = Get-Command 'curl.exe' -ErrorAction Stop
+        # Pin the DNS result, bypass proxies, and never follow redirects.
+        $options = @('--noproxy','*','--fail','--silent','--show-error','--connect-timeout','3','--max-time','600','--speed-time','20','--speed-limit','1024')
+        if ($serverName -ne $ip) { $options += @('--resolve',"$($serverName):8765:$ip") }
+        & $curl.Source @options -o $partial $uri
+        if ($LASTEXITCODE -ne 0) { throw "LAN transfer failed (curl $LASTEXITCODE)." }
+        if ((Get-Item -LiteralPath $partial).Length -ne $ExpectedSize -or
+            (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'LAN package did not match GitHub SHA256 and size.' }
+        if (Test-Path -LiteralPath $ZipPath) {
+            $target = Get-Item -LiteralPath $ZipPath -Force
+            if ($target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe existing download path.' }
+        }
+        Move-Item -LiteralPath $partial -Destination $ZipPath -Force -ErrorAction Stop
+        Write-Host "Verified LAN update from $serverName. Internet download skipped." -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "LAN unavailable or verification failed. Falling back to GitHub: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $false
+    } finally {
+        if ($partial -and (Test-Path -LiteralPath $partial -PathType Leaf)) {
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+function Start-LanDistribution([string]$ZipPath) {
+    # The update is public; expose ONLY this ZIP for up to two hours.
+    # No SMB shares, guest authentication, accounts, firewall or network policy changes.
+    $cacheDir = Join-Path ([IO.Path]::GetTempPath()) ('MorabaaLan_' + [Guid]::NewGuid().ToString('N'))
+    $cacheReady = $false
+    $process = $null
+    $cacheZip = $null
+    $helper = $null
+    try {
+        $zipItem = Get-Item -LiteralPath $ZipPath -Force
+        if ($zipItem.PSIsContainer -or ($zipItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $zipItem.Name -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.zip$') { throw 'Unsafe LAN cache package.' }
+        $null = New-Item -ItemType Directory -Path $cacheDir
+        $cacheZip = Join-Path $cacheDir $zipItem.Name
+        Copy-Item -LiteralPath $zipItem.FullName -Destination $cacheZip -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $cacheZip -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $zipItem.FullName -Algorithm SHA256).Hash) { throw 'Local LAN cache hash mismatch.' }
+        $helper = Join-Path $cacheDir 'serve.ps1'
+        $helperSource = @'
+param([Parameter(Mandatory=$true)][string]$CacheDir,[Parameter(Mandatory=$true)][string]$ZipName)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+function IsPrivateIPv4([Net.IPAddress]$Address) {
+    if ($Address.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $b=$Address.GetAddressBytes()
+    return ($b[0] -eq 10 -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168))
+}
+function IsSameSubnet([Net.IPAddress]$Remote,[Net.IPAddress]$Local,[int]$PrefixLength) {
+    if (-not (IsPrivateIPv4 $Remote)) { return $false }
+    $r=$Remote.GetAddressBytes();$l=$Local.GetAddressBytes()
+    for($i=0;$i -lt 4;$i++){
+        $bits=[Math]::Max(0,[Math]::Min(8,$PrefixLength-8*$i))
+        if ($bits -eq 0) { break }
+        $mask=256-(1 -shl (8-$bits))
+        if (($r[$i] -band $mask) -ne ($l[$i] -band $mask)) { return $false }
+    }
+    return $true
+}
+$cache=Get-Item -LiteralPath $CacheDir -Force
+$temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+if (-not $cache.PSIsContainer -or ($cache.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    $cache.Parent.FullName.TrimEnd('\') -ine $temp -or $cache.Name -notmatch '^MorabaaLan_[a-fA-F0-9]{32}$' -or
+    $ZipName -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.zip$') { throw 'Invalid cache.' }
+$zip=Get-Item -LiteralPath (Join-Path $cache.FullName $ZipName) -Force
+if ($zip.PSIsContainer -or ($zip.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid ZIP.' }
+$listener=$null
+try {
+    $interfaces=@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
+        $_.AddressState -eq 'Preferred' -and $_.PrefixLength -ge 8 -and $_.PrefixLength -le 32 -and (IsPrivateIPv4 ([Net.IPAddress]::Parse($_.IPAddress)))
+    })
+    if ($interfaces.Count -eq 0) { throw 'No private IPv4 LAN interface.' }
+    $listener=New-Object System.Net.HttpListener
+    # Explicit names and private addresses only: no wildcard HTTP prefixes.
+    $names=@($env:COMPUTERNAME)+@($interfaces | ForEach-Object { $_.IPAddress })
+    foreach($name in ($names | Sort-Object -Unique)) {
+        if ($name -match '^[A-Za-z0-9][A-Za-z0-9.-]*$') {
+            $listener.Prefixes.Add("http://$($name):8765/morabaa-updates/")
+        }
+    }
+    $listener.AuthenticationSchemes=[Net.AuthenticationSchemes]::Anonymous
+    $listener.Start()
+    [IO.File]::WriteAllText((Join-Path $cache.FullName 'ready.txt'),'READY')
+    $deadline=[DateTime]::UtcNow.AddHours(2)
+    $exactPath="/morabaa-updates/$ZipName"
+    while([DateTime]::UtcNow -lt $deadline){
+        $pending=$listener.GetContextAsync()
+        while(-not $pending.Wait(1000) -and [DateTime]::UtcNow -lt $deadline){}
+        if(-not $pending.IsCompleted){break}
+        $ctx=$pending.GetAwaiter().GetResult()
+        $response=$ctx.Response
+        try {
+            $remote=$ctx.Request.RemoteEndPoint.Address
+            if ($remote.IsIPv4MappedToIPv6) { $remote=$remote.MapToIPv4() }
+            $allowed=$false
+            foreach ($iface in $interfaces) {
+                if (IsSameSubnet $remote ([Net.IPAddress]::Parse($iface.IPAddress)) $iface.PrefixLength) { $allowed=$true;break }
+            }
+            if(-not $allowed){$response.StatusCode=403;continue}
+            if($ctx.Request.HttpMethod -notin @('GET','HEAD') -or $ctx.Request.Url.AbsolutePath -cne $exactPath -or $ctx.Request.Url.Query){$response.StatusCode=404;continue}
+            $response.StatusCode=200
+            $response.ContentType='application/zip'
+            $response.ContentLength64=$zip.Length
+            $response.Headers.Add('Cache-Control','no-store')
+            if($ctx.Request.HttpMethod -eq 'GET'){
+                $stream=[IO.File]::OpenRead($zip.FullName)
+                try {
+                    $buffer=New-Object byte[] 65536
+                    while (($read=$stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+                        if ([DateTime]::UtcNow -ge $deadline) { break }
+                        $response.OutputStream.Write($buffer,0,$read)
+                    }
+                } finally {$stream.Dispose()}
+            }
+        } catch {} finally { try { $response.Close() } catch {} }
+    }
+} catch {
+    try { [IO.File]::WriteAllText((Join-Path $cache.FullName 'failed.txt'),$_.Exception.Message) } catch {}
+} finally {
+    if($listener){try{$listener.Close()}catch{}}
+    # Delete only the three generated artifacts; never delete an arbitrary tree.
+    foreach($file in @($zip.FullName,(Join-Path $cache.FullName 'ready.txt'),(Join-Path $cache.FullName 'serve.ps1'))){
+        if(Test-Path -LiteralPath $file -PathType Leaf){Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue}
+    }
+    if(@(Get-ChildItem -LiteralPath $cache.FullName -Force).Count -eq 0){Remove-Item -LiteralPath $cache.FullName -Force -ErrorAction SilentlyContinue}
+}
+'@
+        [IO.File]::WriteAllText($helper,$helperSource,(New-Object Text.UTF8Encoding($true)))
+        $winPS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $args=@('-NoProfile','-File',('"{0}"' -f $helper),'-CacheDir',('"{0}"' -f $cacheDir),'-ZipName',('"{0}"' -f $zipItem.Name))
+        $process=Start-Process -FilePath $winPS -ArgumentList $args -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $ready=Join-Path $cacheDir 'ready.txt'
+        $failed=Join-Path $cacheDir 'failed.txt'
+        for($i=0;$i -lt 40;$i++){
+            if(Test-Path -LiteralPath $ready -PathType Leaf){$cacheReady=$true;break}
+            if((Test-Path -LiteralPath $failed -PathType Leaf) -or $process.HasExited){break}
+            Start-Sleep -Milliseconds 250
+        }
+        if(-not $cacheReady){
+            $reason=if(Test-Path -LiteralPath $failed){Get-Content -LiteralPath $failed -Raw}else{'Listener did not report ready.'}
+            throw $reason
+        }
+        Write-Host "LAN update distributor ready for 2 hours at $env:COMPUTERNAME port 8765." -ForegroundColor Green
+        Write-Host 'Only the verified public ZIP is served. No Windows sharing settings were changed.' -ForegroundColor Cyan
+    } catch {
+        Write-Warning "LAN distribution unavailable: $($_.Exception.Message). Branches will use GitHub."
+        if (-not $process -or $process.HasExited) {
+            foreach ($file in @($cacheZip,$helper)) {
+                if ($file -and (Test-Path -LiteralPath $file -PathType Leaf) -and (Test-Within $file $cacheDir)) {
+                    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+}
+
+function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
     $repo = 'zaidfahem/update'
     $tag = (Read-Host 'Release tag (e.g. 684.5; Enter for latest)').Trim()
     $assetName = 'Morabaa7.zip'
@@ -309,6 +497,8 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
     } else {
         Write-Host "Downloading release: $actualTag ($sizeMB MB) to $zipPath..." -ForegroundColor Cyan
     }
+
+    if ($Mode -eq 'BRANCH' -and (Try-LanZip $InstallRoot $zipPath $expectedSize $expectedHash)) { return $zipPath }
 
     # Open-ended timeout with automatic resume and retry loop
     $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
@@ -453,7 +643,7 @@ $backup = $null
 $zip = $null
 $success = $false
 try {
-    Write-Host 'MORABAA 7 UPDATER - FAST MODE / RETRY + ROLLBACK' -ForegroundColor Cyan
+    Write-Host 'MORABAA 7 UPDATER - FAST MODE / RETRY + ROLLBACK + LAN' -ForegroundColor Cyan
     $exeName = 'Morabaa 7.exe'
     $installation = Invoke-UpdateStep 'Find installation' {
         $candidateExe = Find-MorabaaExe $exeName
@@ -494,7 +684,7 @@ try {
         $null = New-Item -ItemType Directory -Path $folder
         $folder
     }
-    $zip = Invoke-UpdateStep 'Download and verify update' { Get-GitHubZip $work $mode }
+    $zip = Invoke-UpdateStep 'Download and verify update' { Get-GitHubZip $work $mode $root }
 
     $payload = Invoke-UpdateStep 'Extract and validate ZIP' {
     Write-Host 'Extracting update package...' -ForegroundColor Cyan
@@ -593,6 +783,7 @@ try {
     Write-Host 'Update completed successfully!' -ForegroundColor Green
     if ($previous) { Write-Host "Old files backup (ZIP): $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
+    if ($mode -eq 'MAIN') { Start-LanDistribution $zip }
     Invoke-UpdateStep 'Clean temporary files' { Clear-SuccessTemp $work $zip } -Optional
     Invoke-UpdateStep 'Start Morabaa' { Start-UpdatedMorabaa $exePath $root } -Optional
 } catch {
