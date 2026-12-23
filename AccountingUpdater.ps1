@@ -32,15 +32,22 @@ function Invoke-FileCopy([string]$Source, [string]$Destination, [switch]$Overlay
     & robocopy.exe $Source $Destination /E $copy /DCOPY:DAT /R:1 /W:1 /XJ /NP /NFL /NDL @extra | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Robocopy failed (code $LASTEXITCODE)." }
 }
-function Get-AppProcesses([string]$Root) {
+function Get-TargetProcesses([string]$Root, [string[]]$TargetExeNames) {
     $ids = @()
+    $targetLower = @($TargetExeNames | ForEach-Object { $_.ToLowerInvariant() })
     foreach ($proc in Get-Process -ErrorAction SilentlyContinue) {
-        try { if ($proc.Path -and (Test-Within $proc.Path $Root)) { $ids += $proc.Id } } catch {}
+        try {
+            if ($proc.Path -and (Test-Within $proc.Path $Root)) {
+                $fileName = [IO.Path]::GetFileName($proc.Path).ToLowerInvariant()
+                if ($targetLower -contains $fileName) { $ids += $proc.Id }
+            }
+        } catch {}
     }
     try {
         foreach ($proc in Get-CimInstance -ClassName Win32_Process -ErrorAction Stop) {
             if ($proc.ExecutablePath -and (Test-Within $proc.ExecutablePath $Root)) {
-                $ids += [int]$proc.ProcessId
+                $fileName = [IO.Path]::GetFileName($proc.ExecutablePath).ToLowerInvariant()
+                if ($targetLower -contains $fileName) { $ids += [int]$proc.ProcessId }
             }
         }
     } catch {}
@@ -188,15 +195,12 @@ $previous = $null
 $root = $null
 $work = $null
 $backup = $null
-$stoppedServices = @()
 $success = $false
 try {
     Write-Host 'MORABAA 7 UPDATER - FAST MODE' -ForegroundColor Cyan
     $exeName = 'Morabaa 7.exe'
-    $processName = [IO.Path]::GetFileNameWithoutExtension($exeName)
     $exePath = Find-MorabaaExe $exeName
     $root = Split-Path -Parent $exePath
-    $running = @(Get-AppProcesses $root | Where-Object { $_.ProcessName -ieq $processName })
     $parent = Split-Path -Parent $root
     if (-not $parent -or (Test-Within $root $env:windir) -or
         $root -ieq $env:ProgramFiles -or $root -ieq ${env:ProgramFiles(x86)} -or
@@ -238,7 +242,12 @@ try {
         $cursor = $entries[0].FullName
     }
 
+    # Build list of ONLY the .exe files present in the update package (leaves unrelated services like Agent alone)
+    $payloadExes = @(Get-ChildItem -LiteralPath $payload -Recurse -File -Filter '*.exe' -Force | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    if ($payloadExes -notcontains $exeName) { $payloadExes += $exeName }
+
     # 1. Request graceful closure first and wait up to 10 seconds
+    $running = @(Get-TargetProcesses $root $payloadExes)
     foreach ($p in $running) {
         if (-not $p.HasExited) {
             $null = $p.CloseMainWindow()
@@ -246,28 +255,10 @@ try {
         }
     }
 
-    # 2. Stop any Windows Services running from the install folder
-    try {
-        $allServices = Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue
-        foreach ($svc in $allServices) {
-            if ($svc.PathName) {
-                $cleanPath = $svc.PathName.Trim('"')
-                if ($cleanPath -match '^([A-Za-z]:\\[^"]+?\.exe)') {
-                    $svcExe = $Matches[1]
-                    if ((Test-Within $svcExe $root) -and ($svc.State -eq 'Running')) {
-                        Write-Host "  Stopping service: $($svc.Name)..." -ForegroundColor Yellow
-                        Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
-                        $stoppedServices += $svc.Name
-                    }
-                }
-            }
-        }
-    } catch {}
-
-    # 3. Force close any remaining processes running from the install folder
-    $stillRunning = @(Get-AppProcesses $root)
+    # 2. Force close any remaining target processes from the update package
+    $stillRunning = @(Get-TargetProcesses $root $payloadExes)
     if ($stillRunning.Count -gt 0) {
-        Write-Host "Closing remaining processes forcefully..." -ForegroundColor Yellow
+        Write-Host "Closing target processes forcefully..." -ForegroundColor Yellow
         foreach ($p in $stillRunning) {
             try {
                 Write-Host "  Stopping: $($p.ProcessName) (PID: $($p.Id))" -ForegroundColor Yellow
@@ -279,11 +270,11 @@ try {
         Start-Sleep -Seconds 2
     }
 
-    # 4. Verify and report exact process names if anything is still running
-    $finalCheck = @(Get-AppProcesses $root)
+    # 3. Verify no target processes remain running
+    $finalCheck = @(Get-TargetProcesses $root $payloadExes)
     if ($finalCheck.Count -gt 0) {
         $names = ($finalCheck | ForEach-Object { "$($_.ProcessName) (PID: $($_.Id))" }) -join ', '
-        throw "Applications still running from install folder: $names"
+        throw "Target applications still running from install folder: $names"
     }
 
     if ($mode -eq 'MAIN') {
@@ -328,11 +319,6 @@ try {
     Write-Host 'Update completed successfully!' -ForegroundColor Green
     if ($previous) { Write-Host "Old files backup (ZIP): $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
-
-    foreach ($svcName in $stoppedServices) {
-        Write-Host "Restarting service: $svcName..." -ForegroundColor Cyan
-        Start-Service -Name $svcName -ErrorAction SilentlyContinue
-    }
 } catch {
     Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
     if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
