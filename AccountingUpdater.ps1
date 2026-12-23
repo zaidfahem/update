@@ -102,6 +102,17 @@ function Get-MorabaaServer([string]$InstallRoot) {
     }
     return $name
 }
+function Get-MorabaaVersion([string]$ExePath) {
+    try {
+        $info = (Get-Item -LiteralPath $ExePath -Force).VersionInfo
+        $ver = if (-not [string]::IsNullOrWhiteSpace($info.FileVersion)) { $info.FileVersion } else { $info.ProductVersion }
+        if (-not [string]::IsNullOrWhiteSpace($ver)) {
+            $clean = ($ver.Trim() -replace '[^a-zA-Z0-9._-]', '_')
+            return $clean
+        }
+    } catch {}
+    return ''
+}
 function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
     $repo = 'zaidfahem/update'
     $tag = (Read-Host 'Release tag (e.g. 684.5; Enter for latest)').Trim()
@@ -118,34 +129,73 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode) {
         throw 'The release asset is missing its SHA256 digest.'
     }
     $expectedHash = $Matches[1].ToUpperInvariant()
+    $expectedSize = [long]$asset.size
     $actualTag = [string]$release.tag_name
     $downloadUrl = "https://github.com/$repo/releases/download/$([Uri]::EscapeDataString($actualTag))/$assetName"
-    $sizeMB = [math]::Round($asset.size / 1MB, 1)
-    Write-Host "Downloading release: $actualTag ($sizeMB MB)..." -ForegroundColor Cyan
-    $zipPath = Join-Path $WorkFolder 'github-update.zip'
 
-    # Fast download using built-in curl.exe with live progress bar (falls back to WebClient if unavailable)
-    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
-    if ($curl) {
-        & $curl.Source -L --progress-bar --fail -o $zipPath $downloadUrl
-        if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit code $LASTEXITCODE)." }
-    } else {
-        Write-Host 'curl.exe not found, using WebClient...' -ForegroundColor Yellow
-        $wc = New-Object System.Net.WebClient
-        try {
-            $wc.DownloadFile($downloadUrl, $zipPath)
-        } finally {
-            $wc.Dispose()
+    # Fixed cache folder so resumed or completed downloads are always found
+    $downloadDir = Join-Path ([IO.Path]::GetTempPath()) 'MorabaaUpdates'
+    if (-not (Test-Path -LiteralPath $downloadDir -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $downloadDir -Force
+    }
+    $safeTag = $actualTag -replace '[^a-zA-Z0-9._-]', '_'
+    $zipPath = Join-Path $downloadDir "Morabaa7_$safeTag.zip"
+    $sizeMB = [math]::Round($expectedSize / 1MB, 1)
+
+    # Check if file already exists
+    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+        $currentSize = (Get-Item -LiteralPath $zipPath).Length
+        if ($currentSize -eq $expectedSize) {
+            Write-Host "Found existing complete file: $zipPath. Verifying hash..." -ForegroundColor Cyan
+            if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -eq $expectedHash) {
+                Write-Host "Verified cached download: $actualTag (skipping download)" -ForegroundColor Green
+                return $zipPath
+            } else {
+                Write-Host 'Existing file hash mismatch. Removing and re-downloading...' -ForegroundColor Yellow
+                Remove-Item -LiteralPath $zipPath -Force
+            }
+        } elseif ($currentSize -gt $expectedSize) {
+            Write-Host 'Existing file is larger than expected. Removing and re-downloading...' -ForegroundColor Yellow
+            Remove-Item -LiteralPath $zipPath -Force
+        } else {
+            $curMB = [math]::Round($currentSize / 1MB, 1)
+            Write-Host "Found partial download ($curMB MB / $sizeMB MB). Resuming..." -ForegroundColor Yellow
         }
+    } else {
+        Write-Host "Downloading release: $actualTag ($sizeMB MB) to $zipPath..." -ForegroundColor Cyan
     }
 
-    if ((Get-Item -LiteralPath $zipPath).Length -ne [long]$asset.size) { throw 'GitHub asset size mismatch.' }
+    # Open-ended timeout with automatic resume and retry loop
+    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+    if (-not $curl) {
+        throw 'curl.exe is required for resumable downloads with unlimited timeout.'
+    }
+
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        & $curl.Source -L -C - --progress-bar --fail --max-time 0 --connect-timeout 30 --speed-time 30 --speed-limit 1024 -o $zipPath $downloadUrl
+        $exitCode = $LASTEXITCODE
+
+        if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+            $currentSize = (Get-Item -LiteralPath $zipPath).Length
+            if ($currentSize -eq $expectedSize) {
+                break
+            }
+        }
+
+        Write-Host "Download interrupted (code $exitCode). Retrying & resuming in 5 seconds (attempt $attempt)..." -ForegroundColor Yellow
+        Start-Sleep -Seconds 5
+    }
+
     Write-Host 'Verifying SHA256 hash...' -ForegroundColor Cyan
-    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $expectedHash) { throw 'GitHub asset SHA256 mismatch.' }
+    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $expectedHash) {
+        throw 'GitHub asset SHA256 mismatch after download.'
+    }
     Write-Host "Verified GitHub download: $actualTag" -ForegroundColor Green
     return $zipPath
 }
-function New-VerifiedSqlBackup([string]$InstallRoot) {
+function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
     Add-Type -AssemblyName System.Data
     $server = Get-MorabaaServer $InstallRoot
     $database = 'MorabaaDB'
@@ -189,8 +239,9 @@ function New-VerifiedSqlBackup([string]$InstallRoot) {
 
             if (Test-Within $folder $InstallRoot) { throw 'SQL backup folder must be outside the app folder.' }
             $safeName = $database -replace '[^a-zA-Z0-9_-]', '_'
+            $verTag = if ($AppVersion) { "_v$AppVersion" } else { '' }
             $suffix = [Guid]::NewGuid().ToString('N').Substring(0,8)
-            $backup = $folder.TrimEnd('\') + '\' + $safeName + '_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + $suffix + '.bak'
+            $backup = $folder.TrimEnd('\') + '\' + $safeName + $verTag + '_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + $suffix + '.bak'
             $null = $cmd.Parameters.Add('@file', [System.Data.SqlDbType]::NVarChar, 4000)
             $cmd.Parameters['@file'].Value = $backup
             $cmd.CommandText = 'BACKUP DATABASE @db TO DISK = @file WITH COPY_ONLY, CHECKSUM, STOP_ON_ERROR'
@@ -292,7 +343,11 @@ try {
     }
 
     if ($mode -eq 'MAIN') {
-        $backup = New-VerifiedSqlBackup $root
+        $appVersion = Get-MorabaaVersion $exePath
+        if ($appVersion) {
+            Write-Host "Detected current Morabaa version: $appVersion" -ForegroundColor Cyan
+        }
+        $backup = New-VerifiedSqlBackup $root $appVersion
 
         # Compress existing app folder BEFORE overwriting files (excluding Agent4)
         $driveRoot = [IO.Path]::GetPathRoot($root)
@@ -302,7 +357,8 @@ try {
         }
         $tag = Get-Date -Format 'yyyyMMdd_HHmmss'
         $base = Split-Path -Leaf $root
-        $previousZip = Join-Path $backupFolder ($base + '_before_' + $tag + '.zip')
+        $verTag = if ($appVersion) { "_v$appVersion" } else { '' }
+        $previousZip = Join-Path $backupFolder ($base + $verTag + '_before_' + $tag + '.zip')
         Write-Host "Compressing current app folder (excluding Agent4) to: $previousZip..." -ForegroundColor Cyan
         $zipStage = Join-Path $work 'backup_stage'
         $null = New-Item -ItemType Directory -Path $zipStage -Force
