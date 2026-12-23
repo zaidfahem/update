@@ -29,7 +29,7 @@ function Assert-PlainTree([string]$Root) {
 function Invoke-FileCopy([string]$Source, [string]$Destination, [switch]$Overlay) {
     $copy = if ($Overlay) { '/COPY:DAT' } else { '/COPY:DATS' }
     $extra = if ($Overlay) { @('/IS', '/IT') } else { @() }
-    & robocopy.exe $Source $Destination /E $copy /DCOPY:DAT /R:1 /W:1 /XJ /NP /NFL /NDL @extra
+    & robocopy.exe $Source $Destination /E $copy /DCOPY:DAT /R:1 /W:1 /XJ /NP /NFL /NDL @extra | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Robocopy failed (code $LASTEXITCODE)." }
 }
 function Get-AppProcesses([string]$Root) {
@@ -184,7 +184,6 @@ function New-VerifiedSqlBackup([string]$InstallRoot) {
     } finally { $conn.Dispose(); $password.Dispose() }
 }
 
-$stage = $null
 $previous = $null
 $root = $null
 $work = $null
@@ -211,10 +210,10 @@ try {
     $modeInput = (Read-Host 'PC Type: Press Enter for MAIN, or type 0 for BRANCH').Trim()
     if ([string]::IsNullOrWhiteSpace($modeInput)) {
         $mode = 'MAIN'
-        Write-Host 'Selected: MAIN (SQL backup + files)' -ForegroundColor Green
+        Write-Host 'Selected: MAIN (SQL backup + ZIP old folder + update files)' -ForegroundColor Green
     } elseif ($modeInput -eq '0') {
         $mode = 'BRANCH'
-        Write-Host 'Selected: BRANCH (files only)' -ForegroundColor Green
+        Write-Host 'Selected: BRANCH (update files only)' -ForegroundColor Green
     } else {
         throw 'Invalid choice. Press Enter for MAIN or type 0 for BRANCH.'
     }
@@ -270,50 +269,49 @@ try {
 
     if ($mode -eq 'MAIN') {
         $backup = New-VerifiedSqlBackup $root
+
+        # Compress existing app folder BEFORE overwriting files
+        $driveRoot = [IO.Path]::GetPathRoot($root)
+        $backupFolder = Join-Path $driveRoot 'Backup Before Update'
+        if (-not (Test-Path -LiteralPath $backupFolder -PathType Container)) {
+            $null = New-Item -ItemType Directory -Path $backupFolder -Force
+        }
+        $tag = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $base = Split-Path -Leaf $root
+        $previousZip = Join-Path $backupFolder ($base + '_before_' + $tag + '.zip')
+        Write-Host "Compressing current app folder to: $previousZip..." -ForegroundColor Cyan
+        Compress-Archive -LiteralPath $root -DestinationPath $previousZip -Force
+        $previous = $previousZip
+        Write-Host "Old files archived: $previousZip" -ForegroundColor Green
     } else {
-        Write-Host 'BRANCH mode: Skipping SQL backup.' -ForegroundColor Cyan
+        Write-Host 'BRANCH mode: Skipping SQL backup and folder compression.' -ForegroundColor Cyan
     }
 
+    # Replace files directly inside the existing folder while preserving ServerName.txt
     Assert-PlainTree $root
-    $tag = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + [Guid]::NewGuid().ToString('N').Substring(0,8)
-    $base = Split-Path -Leaf $root
-    $stage = Join-Path $parent ($base + '.update_' + $tag)
-    $previous = Join-Path $parent ($base + '.before_' + $tag)
-    $null = New-Item -ItemType Directory -Path $stage
-    Write-Host 'Staging files...'
-    Invoke-FileCopy $root $stage
-    Invoke-FileCopy $payload $stage -Overlay
-    Copy-Item -LiteralPath $configPath -Destination (Join-Path $stage 'ServerName.txt') -Force
-    if ((Get-FileHash -LiteralPath $configPath).Hash -ne (Get-FileHash -LiteralPath (Join-Path $stage 'ServerName.txt')).Hash) { throw 'ServerName.txt preservation failed.' }
-    Set-Acl -LiteralPath $stage -AclObject (Get-Acl -LiteralPath $root)
+    $savedServerName = Get-Content -LiteralPath $configPath -Raw
+    Write-Host "Updating files directly inside: $root..." -ForegroundColor Cyan
+    Invoke-FileCopy $payload $root -Overlay
+    [IO.File]::WriteAllText($configPath, $savedServerName)
+
+    # Verify updated files were copied correctly
     foreach ($f in Get-ChildItem -LiteralPath $payload -Recurse -File -Force) {
         $rel = $f.FullName.Substring($payload.Length).TrimStart('\')
         if ($rel -ieq 'ServerName.txt') { continue }
-        $dest = Join-Path $stage $rel
-        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Missing staged file: $rel" }
+        $dest = Join-Path $root $rel
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "Missing updated file: $rel" }
         if ((Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $dest).Hash) {
-            throw "Staged file hash mismatch: $rel"
+            throw "Updated file hash mismatch: $rel"
         }
     }
-    if (@(Get-AppProcesses $root).Count -gt 0) { throw 'App was reopened. Update cancelled.' }
-    Set-Location -LiteralPath $parent
-    [IO.Directory]::Move($root, $previous)
-    try {
-        [IO.Directory]::Move($stage, $root)
-    } catch {
-        if (-not (Test-Path -LiteralPath $root)) {
-            [IO.Directory]::Move($previous, $root)
-        }
-        throw
-    }
+
     $success = $true
     Write-Host 'Update completed successfully!' -ForegroundColor Green
-    Write-Host "Original files: $previous"
+    if ($previous) { Write-Host "Old files backup (ZIP): $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
 } catch {
     Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
-    if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Original files retained: $previous" }
-    if ($stage -and (Test-Path -LiteralPath $stage)) { Write-Host "Staging files retained: $stage" }
+    if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
 } finally {
     if ($work) { Write-Host "Temporary workspace: $work" }
