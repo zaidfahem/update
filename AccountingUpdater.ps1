@@ -236,16 +236,36 @@ try {
         $cursor = $entries[0].FullName
     }
 
-    # Request graceful closure only. Never forcibly terminate the accounting EXE.
+    # 1. Request graceful closure first and wait up to 10 seconds
     foreach ($p in $running) {
         if (-not $p.HasExited) {
             $null = $p.CloseMainWindow()
-            $null = $p.WaitForExit(20000)
+            $null = $p.WaitForExit(10000)
         }
     }
-    if (@(Get-AppProcesses $root).Count -gt 0) {
-        throw 'Applications still running from install folder. Close them normally and try again.'
+
+    # 2. Force close any remaining processes running from the install folder
+    $stillRunning = @(Get-AppProcesses $root)
+    if ($stillRunning.Count -gt 0) {
+        Write-Host "Closing remaining processes forcefully..." -ForegroundColor Yellow
+        foreach ($p in $stillRunning) {
+            try {
+                Write-Host "  Stopping: $($p.ProcessName) (PID: $($p.Id))" -ForegroundColor Yellow
+                Stop-Process -Id $p.Id -Force -ErrorAction Stop
+            } catch {
+                Write-Host "  Could not stop $($p.ProcessName) (PID: $($p.Id)): $($_.Exception.Message)" -ForegroundColor Red
+            }
+        }
+        Start-Sleep -Seconds 2
     }
+
+    # 3. Verify and report exact process names if anything is still running
+    $finalCheck = @(Get-AppProcesses $root)
+    if ($finalCheck.Count -gt 0) {
+        $names = ($finalCheck | ForEach-Object { "$($_.ProcessName) (PID: $($_.Id))" }) -join ', '
+        throw "Applications still running from install folder: $names"
+    }
+
     if ($mode -eq 'MAIN') { $backup = New-VerifiedSqlBackup $root }
 
     Assert-PlainTree $root
