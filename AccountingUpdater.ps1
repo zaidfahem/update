@@ -255,10 +255,56 @@ function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
     } finally { $conn.Dispose(); $password.Dispose() }
 }
 
+
+function Clear-SuccessTemp([string]$WorkFolder, [string]$ZipPath) {
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    # Remove only the verified ZIP used by this successful update, never backups.
+    try {
+        if ($ZipPath -and (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+            $zip = Get-Item -LiteralPath $ZipPath -Force
+            $cache = Get-Item -LiteralPath (Join-Path $tempRoot 'MorabaaUpdates') -Force
+            if ($cache.PSIsContainer -and
+                -not ($cache.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                $cache.Parent.FullName.TrimEnd('\') -ieq $tempRoot -and
+                $zip.DirectoryName -ieq $cache.FullName -and
+                $zip.Name -match '^Morabaa7_[A-Za-z0-9._-]+\.zip$' -and
+                -not ($zip.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Remove-Item -LiteralPath $zip.FullName -Force -ErrorAction Stop
+                Write-Host 'Downloaded ZIP cleaned.' -ForegroundColor Cyan
+            } else { Write-Warning 'ZIP path did not pass the cleanup safety checks. Left untouched.' }
+        }
+    } catch { Write-Warning "Could not remove downloaded ZIP: $($_.Exception.Message)" }
+    # Remove the unique extraction/staging directory created by this run.
+    try {
+        if ($WorkFolder -and (Test-Path -LiteralPath $WorkFolder -PathType Container)) {
+            $folder = Get-Item -LiteralPath $WorkFolder -Force
+            if ($folder.Parent.FullName.TrimEnd('\') -ine $tempRoot -or
+                $folder.Name -notmatch '^AccountingUpdate_[a-fA-F0-9]{32}$') {
+                throw 'Temporary directory did not pass the cleanup safety checks.'
+            }
+            Assert-PlainTree $folder.FullName
+            Remove-Item -LiteralPath $folder.FullName -Recurse -Force -ErrorAction Stop
+            Write-Host 'Temporary extraction and staging files cleaned.' -ForegroundColor Cyan
+        }
+    } catch { Write-Warning "Could not clean temporary workspace: $($_.Exception.Message)" }
+}
+function Start-UpdatedMorabaa([string]$ExePath, [string]$InstallRoot) {
+    try {
+        if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw 'Updated executable not found.' }
+        if (@(Get-TargetProcesses $InstallRoot @([IO.Path]::GetFileName($ExePath))).Count -gt 0) {
+            Write-Host 'Morabaa is already running.' -ForegroundColor Green
+            return
+        }
+        $app = Start-Process -FilePath $ExePath -WorkingDirectory $InstallRoot -PassThru -ErrorAction Stop
+        Write-Host "Morabaa launched (PID: $($app.Id)). Please verify it opens correctly." -ForegroundColor Green
+    } catch { Write-Warning "Files were updated successfully, but automatic launch failed: $($_.Exception.Message). Open Morabaa manually." }
+}
+
 $previous = $null
 $root = $null
 $work = $null
 $backup = $null
+$zip = $null
 $success = $false
 try {
     Write-Host 'MORABAA 7 UPDATER - FAST MODE' -ForegroundColor Cyan
@@ -393,12 +439,15 @@ try {
     Write-Host 'Update completed successfully!' -ForegroundColor Green
     if ($previous) { Write-Host "Old files backup (ZIP): $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
+    Clear-SuccessTemp $work $zip
+    Start-UpdatedMorabaa $exePath $root
 } catch {
     Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
     if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
 } finally {
-    if ($work) { Write-Host "Temporary workspace: $work" }
+    if (-not $success -and $work) { Write-Host "Temporary workspace retained for troubleshooting: $work" }
+    if (-not $success -and $zip) { Write-Host "Downloaded ZIP retained for retry: $zip" }
     $null = Read-Host 'Press Enter to exit'
 }
 if (-not $success) { exit 1 }
