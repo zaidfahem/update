@@ -67,56 +67,11 @@ function Save-LocalSqlPassword([string]$Server, [Security.SecureString]$Password
 }
 # Access service credentials are provisioned by the operator once per authorized Windows user.
 # Never embed Cloudflare or SQL credentials in the public updater.
-function Get-VaultCredentialPath {
-    Join-Path (Join-Path $env:LOCALAPPDATA 'MorabaaUpdaterCredentials') 'cloudflare-access.dpapi'
-}
-function Invoke-MorabaaVault([string]$ClientId, [Security.SecureString]$ClientSecret, [switch]$Health) {
-    if ($ClientId -notmatch '^[A-Za-z0-9._-]{8,250}$' -or $null -eq $ClientSecret -or $ClientSecret.Length -lt 16) { throw 'Invalid Access credentials.' }
-    $uri = if ($Health) { 'https://morabaa-update-vault.zaidfahem4.workers.dev/v1/health' } else { 'https://morabaa-update-vault.zaidfahem4.workers.dev/v1/credential' }
-    $method = if ($Health) { 'GET' } else { 'POST' }
-    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($ClientSecret)
-    $headers = $null
-    try {
-        $headers = @{ 'CF-Access-Client-Id'=$ClientId; 'CF-Access-Client-Secret'=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr); 'Accept'='application/json' }
-        $response = Invoke-RestMethod -Uri $uri -Method $method -Headers $headers -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
-        if ($Health) { return ($response.ready -eq $true) }
-        if ($response.password -isnot [string] -or $response.password.Length -lt 1 -or $response.password.Length -gt 512) { throw 'Credential response invalid.' }
-        return (ConvertTo-SecureString -String $response.password -AsPlainText -Force)
-    } finally { if ($headers) { $headers.Clear() }; [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
-}
-function Save-VaultCredentials([string]$ClientId, [Security.SecureString]$ClientSecret) {
-    if (-not (Invoke-MorabaaVault $ClientId $ClientSecret -Health)) { throw 'Vault is not ready or Access authorization failed.' }
-    $path = Get-VaultCredentialPath
-    $folder = Split-Path -Parent $path
-    $null = New-Item -ItemType Directory -Path $folder -Force
-    if ((Get-Item -LiteralPath $folder -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe credential folder.' }
-    if (Test-Path -LiteralPath $path) {
-        $file = Get-Item -LiteralPath $path -Force
-        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe credential file.' }
-    }
-    $idSecure = ConvertTo-SecureString -String $ClientId -AsPlainText -Force
-    try {
-        $data = @{ Id=($idSecure | ConvertFrom-SecureString); Secret=($ClientSecret | ConvertFrom-SecureString) } | ConvertTo-Json -Compress
-        Set-Content -LiteralPath $path -Value $data -Encoding ASCII -ErrorAction Stop
-    } finally { $idSecure.Dispose() }
-}
-function Get-RemoteSqlPassword {
-    $idSecure=$null; $secret=$null; $idPtr=[IntPtr]::Zero
-    try {
-        $path = Get-VaultCredentialPath
-        $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
-        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 16384) { throw 'Unsafe credential file.' }
-        $data = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
-        $idSecure = ConvertTo-SecureString $data.Id -ErrorAction Stop
-        $secret = ConvertTo-SecureString $data.Secret -ErrorAction Stop
-        $idPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($idSecure)
-        $clientId = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($idPtr)
-        return (Invoke-MorabaaVault $clientId $secret)
-    } catch { return $null }
-    finally {
-        if ($idPtr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($idPtr) }
-        if ($idSecure) { $idSecure.Dispose() }; if ($secret) { $secret.Dispose() }
-    }
+function Get-LaunchSqlPassword {
+    $value = [Environment]::GetEnvironmentVariable('MORABAA_SQL_PASSWORD','Process')
+    if ([string]::IsNullOrEmpty($value)) { return $null }
+    try { return (ConvertTo-SecureString -String $value -AsPlainText -Force) }
+    finally { $value = $null }
 }
 
 $script:SkipCachedSqlPassword = $false
@@ -777,20 +732,16 @@ function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
     Write-Host "SQL Server: $server | DB: $database | Login: $login"
     $password = $null
     $fromCache = $false
-    $fromVault = $false
-    $vaultConfigured = Test-Path -LiteralPath (Get-VaultCredentialPath)
+    $fromLaunch = $false
     if (-not $script:SkipCachedSqlPassword) {
-        if ($vaultConfigured) {
-            Write-Host 'Requesting SQL credential from protected Cloudflare vault...' -ForegroundColor Cyan
-            $password = Get-RemoteSqlPassword
-            $fromVault = ($null -ne $password)
-            if (-not $fromVault) { Write-Warning 'Cloudflare credential unavailable. Enter SQL password manually.' }
-        } else {
+        $password = Get-LaunchSqlPassword
+        $fromLaunch = ($null -ne $password)
+        if (-not $fromLaunch) {
             $password = Get-LocalSqlPassword $server
             $fromCache = ($null -ne $password)
         }
     }
-    if ($fromVault) { Write-Host 'Using authorized Cloudflare SQL credential.' -ForegroundColor Cyan }
+    if ($fromLaunch) { Write-Host 'Using SQL credential supplied by launcher.' -ForegroundColor Cyan }
     elseif ($fromCache) { Write-Host 'Using saved encrypted SQL credential.' -ForegroundColor Cyan }
     else { $password = Read-UpdaterInput 'SQL password (manual fallback)' -AsSecureString }
     $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
@@ -811,14 +762,14 @@ function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
             try { $conn.Open(); break } catch {
                 $conn.Dispose(); $conn = $null
                 $script:SkipCachedSqlPassword = $true
-                if (-not ($fromVault -or $fromCache)) { throw }
+                if (-not ($fromLaunch -or $fromCache)) { throw }
                 Write-Warning 'Automatic SQL login failed. Enter SQL password manually.'
                 $password.Dispose(); $password = $null
-                $fromVault=$false; $fromCache=$false
+                $fromLaunch=$false; $fromCache=$false
                 $password = Read-UpdaterInput 'SQL password (manual fallback)' -AsSecureString
             }
         }
-        if (-not ($fromCache -or $fromVault -or $vaultConfigured)) { Save-LocalSqlPassword $server $password }
+        if (-not ($fromCache -or $fromLaunch)) { Save-LocalSqlPassword $server $password }
         $script:SkipCachedSqlPassword = $false
         $cmd = $conn.CreateCommand()
         try {
