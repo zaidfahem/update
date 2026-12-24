@@ -29,6 +29,8 @@ namespace MorabaaUiDark {
             try {uint dpi=GetDpiForSystem();if(dpi>=96&&dpi<=384)return dpi/96f;}catch{}
             try {using(var g=Graphics.FromHwnd(IntPtr.Zero))return Math.Max(1f,g.DpiX/96f);}catch{return 1f;}
         }
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+        public static void FocusWindow(IntPtr hwnd){try{SetForegroundWindow(hwnd);}catch{}}
         public static void DarkTitle(IntPtr hwnd){
             try{int value=1;if(DwmSetWindowAttribute(hwnd,20,ref value,4)!=0)DwmSetWindowAttribute(hwnd,19,ref value,4);}catch{}
         }
@@ -194,6 +196,13 @@ function New-InputDialog([string]$title,[string]$message,[bool]$secret,[bool]$ga
     $cancel=New-Button $d 'إلغاء' 20 133 205 38 $secondary
     $ok.DialogResult=[Windows.Forms.DialogResult]::OK;$cancel.DialogResult=[Windows.Forms.DialogResult]::Cancel
     $d.AcceptButton=$ok;$d.CancelButton=$cancel
+    $d.ActiveControl=$input
+    if($gate){$d.TopMost=$true}
+    $d.Add_Shown({
+        $d.BringToFront();$d.Activate()
+        if($gate){[MorabaaUiDark.Dpi]::FocusWindow($d.Handle)}
+        $input.Select();[void]$input.Focus()
+    })
     Apply-DpiLayout $d
     try {
         if($d.ShowDialog() -ne [Windows.Forms.DialogResult]::OK){return $null}
@@ -273,12 +282,44 @@ $detect.Add_Click({
     $form.Refresh()
     try{Set-DetectedMorabaaPath @(Get-LiveMorabaaPaths)}
     catch{$pathHint.Text='تعذر اكتشاف المسار — استخدم الاختيار اليدوي';$pathHint.ForeColor=[Drawing.Color]::Gold}
-    finally{$detect.Enabled=$true;$start.Enabled=$true;$browse.Enabled=$true}
+    finally{$detect.Enabled=$true;$start.Enabled=(-not $releaseState.Running);$browse.Enabled=$true}
 })
-$tagLabel=New-Label $form 'الإصدار — اتركه فارغاً للأحدث' 368 301 328 23 10 $true
+$tagLabel=New-Label $form 'اختر إصدار التحديث' 368 301 328 23 10 $true
 $tagPanel=New-Object MorabaaUiDark.RoundPanel;$tagPanel.SetBounds(368,328,328,35);$tagPanel.BackColor=$surface;$form.Controls.Add($tagPanel)
-$tagBox=New-Object Windows.Forms.TextBox;$tagBox.SetBounds(10,7,307,26);$tagBox.Font=$font;$tagBox.BorderStyle='None';$tagBox.BackColor=$surface;$tagBox.ForeColor=$ink;$tagPanel.Controls.Add($tagBox)
-$notice=New-Label $form 'احفظ العمل وأغلق البرنامج في الفرعيات قبل التحديث.' 24 301 328 62 10;$notice.ForeColor=$muted
+$tagBox=New-Object Windows.Forms.ComboBox;$tagBox.SetBounds(5,5,318,28);$tagBox.Font=$font;$tagBox.DropDownStyle='DropDownList';$tagBox.FlatStyle='Flat';$tagBox.BackColor=$surface;$tagBox.ForeColor=$ink;$tagBox.DropDownHeight=220;$tagBox.DrawMode='OwnerDrawFixed';$tagBox.ItemHeight=[int][Math]::Round(23*$dpiScale);$tagPanel.Controls.Add($tagBox)
+$tagBox.Add_DrawItem({
+    param($sender,$eventArgs)
+    $index=$eventArgs.Index
+    $text=if($index -ge 0){[string]$sender.Items[$index]}else{[string]$sender.SelectedItem}
+    $selected=($eventArgs.State -band [Windows.Forms.DrawItemState]::Selected)
+    $bg=if($selected){[Drawing.Color]::FromArgb(23,54,45)}else{$surface}
+    $brush=New-Object Drawing.SolidBrush($bg)
+    try{$eventArgs.Graphics.FillRectangle($brush,$eventArgs.Bounds)}finally{$brush.Dispose()}
+    $flags=[Windows.Forms.TextFormatFlags]::VerticalCenter -bor [Windows.Forms.TextFormatFlags]::NoPrefix -bor [Windows.Forms.TextFormatFlags]::EndEllipsis
+    [Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics,$text,$sender.Font,$eventArgs.Bounds,$ink,$flags)
+})
+$latestLabel='أحدث إصدار حسب GitHub'
+[void]$tagBox.Items.Add($latestLabel);$tagBox.SelectedIndex=0
+$releaseStatus=New-Label $form 'جاري تحميل قائمة الإصدارات' 24 301 328 23 9;$releaseStatus.ForeColor=$muted
+$manageReleases=New-Button $form 'إدارة الإصدارات' 24 328 155 35 $secondary
+$refreshReleases=New-Button $form 'تحديث القائمة' 189 328 159 35 $secondary
+function Show-ReleaseManager {
+    $d=New-Object Windows.Forms.Form
+    $d.Text='إدارة إصدارات المربع';$d.ClientSize=New-Object Drawing.Size(520,245);$d.StartPosition='CenterParent';$d.FormBorderStyle='FixedDialog';$d.MaximizeBox=$false;$d.MinimizeBox=$false;$d.BackColor=$canvas
+    $title=New-Label $d 'رفع إصدار جديد أو قديم' 20 12 480 32 13 $true
+    $instructions=@('1. سجّل دخولك إلى GitHub بحساب المستودع.','2. اختر رقم إصدار مثل 684.5 وأرفق ملف Morabaa7.zip في Assets.','3. انشر الإصدار، ثم اضغط تحديث القائمة في الأداة.') -join [Environment]::NewLine
+    $help=New-Label $d $instructions 20 48 480 101 10
+    $help.ForeColor=$muted
+    $new=New-Button $d 'رفع إصدار' 265 156 235 38
+    $list=New-Button $d 'الإصدارات الموجودة' 20 156 235 38 $secondary
+    $closeManager=New-Button $d 'إغلاق' 20 203 480 29 $secondary
+    $new.Add_Click({Start-Process 'https://github.com/zaidfahem/update/releases/new'})
+    $list.Add_Click({Start-Process 'https://github.com/zaidfahem/update/releases'})
+    $closeManager.Add_Click({$d.Close()})
+    Apply-DpiLayout $d
+    try{[void]$d.ShowDialog($form)}finally{$d.Dispose()}
+}
+$manageReleases.Add_Click({Show-ReleaseManager})
 $phaseLabel=New-Label $form 'جاهز للتحديث' 24 373 672 25 11 $true
 $phaseBar=New-Object MorabaaUiDark.ProgressTrack;$phaseBar.SetBounds(24,402,672,9);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
 $downloadLabel=New-Label $form 'التحميل: —' 454 417 242 24 10;$downloadLabel.ForeColor=$muted
@@ -294,6 +335,49 @@ $start=New-Button $form 'بدء التحديث' 144 573 552 42
 $start.Font=New-Object Drawing.Font('Segoe UI',11,[Drawing.FontStyle]::Bold)
 $close=New-Button $form 'إغلاق' 24 573 108 42 $secondary
 $state=@{Running=$false;PS=$null;Job=$null;Context=$null;InfoIndex=0;WarnIndex=0;ErrorIndex=0}
+$releaseState=@{Running=$false;PS=$null;Job=$null}
+$releaseTimer=New-Object Windows.Forms.Timer;$releaseTimer.Interval=200
+function Set-ReleaseChoices([string[]]$Tags){
+    $selected=[string]$tagBox.SelectedItem
+    $tagBox.Items.Clear();[void]$tagBox.Items.Add($latestLabel)
+    foreach($tag in $Tags){if(-not [string]::IsNullOrWhiteSpace($tag) -and $tag -ne $latestLabel){[void]$tagBox.Items.Add($tag)}}
+    $index=$tagBox.Items.IndexOf($selected)
+    $tagBox.SelectedIndex=if($index -ge 0){$index}else{0}
+    $releaseStatus.Text="الإصدارات المتوفرة: $($tagBox.Items.Count-1)";$releaseStatus.ForeColor=$muted
+}
+function Start-ReleaseRefresh {
+    if($state.Running -or $releaseState.Running){return}
+    $ps=[PowerShell]::Create()
+    try{
+        # Reuse the single verified engine function; no updater actions run here.
+        $tokens=$null;$errors=$null
+        $ast=[Management.Automation.Language.Parser]::ParseFile($EnginePath,[ref]$tokens,[ref]$errors)
+        if($errors.Count){throw 'Cannot parse updater engine.'}
+        $fn=$ast.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-AvailableReleaseTags'},$false)
+        if($fn.Count -ne 1){throw 'Release list function is missing.'}
+        $null=$ps.AddScript($fn[0].Extent.Text+[Environment]::NewLine+'Get-AvailableReleaseTags')
+        $releaseState.PS=$ps;$releaseState.Job=$ps.BeginInvoke();$releaseState.Running=$true
+        $refreshReleases.Enabled=$false;$start.Enabled=$false;$releaseStatus.Text='جاري جلب الإصدارات...'
+        $releaseTimer.Start()
+    }catch{
+        $ps.Dispose();$releaseStatus.Text='تعذر جلب القائمة — أعد المحاولة';$releaseStatus.ForeColor=[Drawing.Color]::Gold
+    }
+}
+$releaseTimer.Add_Tick({
+    if(-not $releaseState.Running -or -not $releaseState.Job.IsCompleted){return}
+    $releaseTimer.Stop()
+    try{
+        $result=@($releaseState.PS.EndInvoke($releaseState.Job) | ForEach-Object {[string]$_})
+        if($releaseState.PS.HadErrors){throw 'GitHub release list request failed.'}
+        Set-ReleaseChoices $result
+    }catch{$releaseStatus.Text='تعذر جلب القائمة — أعد المحاولة';$releaseStatus.ForeColor=[Drawing.Color]::Gold}
+    finally{
+        $releaseState.PS.Dispose();$releaseState.PS=$null;$releaseState.Running=$false
+        $refreshReleases.Enabled=$true;$start.Enabled=$true
+    }
+})
+$refreshReleases.Add_Click({Start-ReleaseRefresh})
+if(-not $SmokeTest){$form.Add_Shown({Start-ReleaseRefresh})}
 $timer=New-Object Windows.Forms.Timer;$timer.Interval=180
 $phaseNames=@{
 'Find installation'=@(8,'اكتشاف مسار البرنامج')
@@ -377,32 +461,37 @@ $timer.Add_Tick({
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false
-            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true
+            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true;$manageReleases.Enabled=$true
+            if($ok){
+                $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
+                $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
+                [void][Windows.Forms.MessageBox]::Show($form,$msg,'اكتمل التحديث','OK',$icon)
+            }
         }
     } catch {Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
     finally{if($state.Running){$timer.Start()}}
 })
 $start.Add_Click({
-    if($state.Running){return}
+    if($state.Running -or $releaseState.Running){return}
     $answer=[Windows.Forms.MessageBox]::Show('هل تم حفظ العمل وإغلاق البرنامج في كل الفرعيات المرتبطة؟','تأكيد بدء التحديث','YesNo','Question')
     if($answer -ne 'Yes'){return}
     $log.Clear();$phaseBar.Value=0;$downloadBar.Value=0;$downloadLabel.Text='التحميل: —';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($mainRadio.Checked){''}else{'0'}
-    $presets['Release tag (e.g. 684.5; Enter for latest)']=$tagBox.Text.Trim()
-    $context=[hashtable]::Synchronized(@{Presets=$presets;InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null})
+    $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
+    $context=[hashtable]::Synchronized(@{Presets=$presets;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
         $state.Job=$ps.BeginInvoke();$state.Running=$true
-        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false
+        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false;$manageReleases.Enabled=$false
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
     }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
 $close.Add_Click({$form.Close()})
 $form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Cancel=$true;[void][Windows.Forms.MessageBox]::Show('انتظر انتهاء التحديث أو استخدم إعادة المحاولة / الإلغاء عند ظهورها.','التحديث قيد التشغيل','OK','Warning')}})
-$form.Add_FormClosed({$timer.Stop();$timer.Dispose()})
+$form.Add_FormClosed({$timer.Stop();$timer.Dispose();$releaseTimer.Stop();$releaseTimer.Dispose();if($releaseState.PS){try{$releaseState.PS.Stop()}catch{};$releaseState.PS.Dispose()}})
 Apply-DpiLayout $form
 if($SmokeTest){
     $form.CreateControl()
@@ -418,6 +507,11 @@ if($SmokeTest){
     Set-DetectedMorabaaPath @('C:\Test Morabaa\Morabaa 7.exe','D:\Other\Morabaa 7.exe')
     if($pathBox.Text -ne 'C:\Test Morabaa'){throw 'Multiple discovery overwrote the path'}
     $pathBox.Clear();$pathHint.Text='شغّل برنامج المربع ثم اضغط اكتشاف المسار';$pathHint.ForeColor=$muted
+    Set-ReleaseChoices @('684.5','684.4')
+    if($tagBox.Items.Count -ne 3 -or $tagBox.SelectedIndex -ne 0){throw 'Release dropdown failed'}
+    $tagBox.SelectedIndex=2
+    if($tagBox.SelectedItem -ne '684.4'){throw 'Older release selection failed'}
+    $tagBox.SelectedIndex=1
     Show-EngineMessage 'STEP: Download and verify update'
     Show-EngineMessage ' 75 183.8M 75 137.8M 0 0 8.5M 0 00:21 00:15 00:06 8.4M'
     if($phaseBar.Value -ne 23 -or $downloadBar.Value -ne 75){throw 'Progress rendering test failed'}
