@@ -189,27 +189,35 @@ function New-InputDialog([string]$title,[string]$message,[bool]$secret,[bool]$ga
     $d.Text=$title;$d.ClientSize=New-Object Drawing.Size(470,190)
     $d.StartPosition='CenterScreen';$d.FormBorderStyle='FixedDialog';$d.MaximizeBox=$false;$d.MinimizeBox=$false;$d.BackColor=$canvas
     $l=New-Label $d $message 20 12 430 65 10 $true
-    $input=New-Object Windows.Forms.TextBox;$input.SetBounds(20,82,430,30);$input.Font=$font;$input.UseSystemPasswordChar=$secret
-    $input.BackColor=$surface;$input.ForeColor=$ink;$input.BorderStyle='FixedSingle'
-    $d.Controls.Add($input)
+    $entryBox=New-Object Windows.Forms.TextBox;$entryBox.SetBounds(20,82,430,30);$entryBox.Font=$font;$entryBox.UseSystemPasswordChar=$secret
+    $entryBox.BackColor=$surface;$entryBox.ForeColor=$ink;$entryBox.BorderStyle='FixedSingle'
+    $d.Controls.Add($entryBox)
     $ok=New-Button $d 'تأكيد' 245 133 205 38
     $cancel=New-Button $d 'إلغاء' 20 133 205 38 $secondary
     $ok.DialogResult=[Windows.Forms.DialogResult]::OK;$cancel.DialogResult=[Windows.Forms.DialogResult]::Cancel
     $d.AcceptButton=$ok;$d.CancelButton=$cancel
-    $d.ActiveControl=$input
+    $d.ActiveControl=$entryBox
     if($gate){$d.TopMost=$true}
+    $d.Tag=$entryBox
     $d.Add_Shown({
-        $d.BringToFront();$d.Activate()
-        if($gate){[MorabaaUiDark.Dpi]::FocusWindow($d.Handle)}
-        $input.Select();[void]$input.Focus()
+        param($sender,$eventArgs)
+        if($sender -isnot [Windows.Forms.Form]){return}
+        $entry=$sender.Tag
+        if($entry -isnot [Windows.Forms.TextBox] -or $entry.IsDisposed){return}
+        $sender.BringToFront()
+        $sender.Activate()
+        if($sender.TopMost){[MorabaaUiDark.Dpi]::FocusWindow($sender.Handle)}
+        $sender.ActiveControl=$entry
+        $entry.Select()
+        [void]$entry.Focus()
     })
     Apply-DpiLayout $d
     try {
         if($d.ShowDialog() -ne [Windows.Forms.DialogResult]::OK){return $null}
-        if($gate){return ($input.Text -ceq '9119')}
-        if($secret){$v=New-Object Security.SecureString;foreach($ch in $input.Text.ToCharArray()){$v.AppendChar($ch)};return $v}
-        return $input.Text
-    } finally {$input.Clear();$d.Dispose()}
+        if($gate){return ($entryBox.Text -ceq '9119')}
+        if($secret){$v=New-Object Security.SecureString;foreach($ch in $entryBox.Text.ToCharArray()){$v.AppendChar($ch)};return $v}
+        return $entryBox.Text
+    } finally {$entryBox.Clear();$d.Dispose()}
 }
 if(-not $SmokeTest){
     while($true){
@@ -301,25 +309,7 @@ $tagBox.Add_DrawItem({
 $latestLabel='أحدث إصدار حسب GitHub'
 [void]$tagBox.Items.Add($latestLabel);$tagBox.SelectedIndex=0
 $releaseStatus=New-Label $form 'جاري تحميل قائمة الإصدارات' 24 301 328 23 9;$releaseStatus.ForeColor=$muted
-$manageReleases=New-Button $form 'إدارة الإصدارات' 24 328 155 35 $secondary
-$refreshReleases=New-Button $form 'تحديث القائمة' 189 328 159 35 $secondary
-function Show-ReleaseManager {
-    $d=New-Object Windows.Forms.Form
-    $d.Text='إدارة إصدارات المربع';$d.ClientSize=New-Object Drawing.Size(520,245);$d.StartPosition='CenterParent';$d.FormBorderStyle='FixedDialog';$d.MaximizeBox=$false;$d.MinimizeBox=$false;$d.BackColor=$canvas
-    $title=New-Label $d 'رفع إصدار جديد أو قديم' 20 12 480 32 13 $true
-    $instructions=@('1. سجّل دخولك إلى GitHub بحساب المستودع.','2. اختر رقم إصدار مثل 684.5 وأرفق ملف Morabaa7.zip في Assets.','3. انشر الإصدار، ثم اضغط تحديث القائمة في الأداة.') -join [Environment]::NewLine
-    $help=New-Label $d $instructions 20 48 480 101 10
-    $help.ForeColor=$muted
-    $new=New-Button $d 'رفع إصدار' 265 156 235 38
-    $list=New-Button $d 'الإصدارات الموجودة' 20 156 235 38 $secondary
-    $closeManager=New-Button $d 'إغلاق' 20 203 480 29 $secondary
-    $new.Add_Click({Start-Process 'https://github.com/zaidfahem/update/releases/new'})
-    $list.Add_Click({Start-Process 'https://github.com/zaidfahem/update/releases'})
-    $closeManager.Add_Click({$d.Close()})
-    Apply-DpiLayout $d
-    try{[void]$d.ShowDialog($form)}finally{$d.Dispose()}
-}
-$manageReleases.Add_Click({Show-ReleaseManager})
+$refreshReleases=New-Button $form 'تحديث القائمة' 24 328 324 35 $secondary
 $phaseLabel=New-Label $form 'جاهز للتحديث' 24 373 672 25 11 $true
 $phaseBar=New-Object MorabaaUiDark.ProgressTrack;$phaseBar.SetBounds(24,402,672,9);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
 $downloadLabel=New-Label $form 'التحميل: —' 454 417 242 24 10;$downloadLabel.ForeColor=$muted
@@ -461,7 +451,7 @@ $timer.Add_Tick({
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false
-            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true;$manageReleases.Enabled=$true
+            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
             if($ok){
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
                 $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
@@ -485,7 +475,7 @@ $start.Add_Click({
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
         $state.Job=$ps.BeginInvoke();$state.Running=$true
-        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false;$manageReleases.Enabled=$false
+        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
     }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
