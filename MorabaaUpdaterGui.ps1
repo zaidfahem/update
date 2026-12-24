@@ -222,12 +222,60 @@ $sub=New-Label $header 'أداة تحديث برنامج المربع' 86 46 610
 $modeLabel=New-Label $form 'نوع الحاسبة' 24 91 672 24 11 $true
 $mainRadio=New-Object MorabaaUiDark.ModeCard;$mainRadio.SetBounds(24,119,328,100);$mainRadio.Title='رئيسية';$mainRadio.Subtitle='بكب وتحديث';$mainRadio.Server=$true;$mainRadio.AccessibleName='رئيسية';$form.Controls.Add($mainRadio);$mainRadio.Checked=$true
 $branchRadio=New-Object MorabaaUiDark.ModeCard;$branchRadio.SetBounds(368,119,328,100);$branchRadio.Title='فرعية';$branchRadio.Subtitle='تحديث الملفات';$branchRadio.Server=$false;$branchRadio.AccessibleName='فرعية';$form.Controls.Add($branchRadio)
-$pathLabel=New-Label $form 'مسار البرنامج (يكتشف تلقائياً إذا تركته فارغاً)' 24 227 672 23 10 $true
-$pathPanel=New-Object MorabaaUiDark.RoundPanel;$pathPanel.SetBounds(140,254,556,36);$pathPanel.BackColor=$surface;$form.Controls.Add($pathPanel)
-$pathBox=New-Object Windows.Forms.TextBox;$pathBox.SetBounds(10,8,536,27);$pathBox.Font=$font;$pathBox.BorderStyle='None';$pathBox.BackColor=$surface;$pathBox.ForeColor=$ink;$pathPanel.Controls.Add($pathBox)
-$browse=New-Button $form 'اختيار المسار' 24 254 107 36 $secondary
-$browse.Add_Click({$dlg=New-Object Windows.Forms.FolderBrowserDialog;try{if($dlg.ShowDialog() -eq 'OK'){$pathBox.Text=$dlg.SelectedPath}}finally{$dlg.Dispose()}})
-$tagLabel=New-Label $form 'الإصدار (فارغ = الأحدث)' 368 301 328 23 10 $true
+$pathLabel=New-Label $form 'مسار البرنامج' 475 227 221 23 10 $true
+$pathHint=New-Label $form 'شغّل برنامج المربع ثم اضغط اكتشاف المسار' 24 227 441 23 9;$pathHint.ForeColor=$muted;$pathHint.TextAlign='MiddleLeft'
+$pathPanel=New-Object MorabaaUiDark.RoundPanel;$pathPanel.SetBounds(258,254,438,36);$pathPanel.BackColor=$surface;$form.Controls.Add($pathPanel)
+$pathBox=New-Object Windows.Forms.TextBox;$pathBox.SetBounds(10,8,418,27);$pathBox.Font=$font;$pathBox.BorderStyle='None';$pathBox.BackColor=$surface;$pathBox.ForeColor=$ink;$pathPanel.Controls.Add($pathBox)
+$browse=New-Button $form 'اختيار يدوي' 24 254 105 36 $secondary
+$detect=New-Button $form 'اكتشاف المسار' 139 254 109 36 $green
+$browse.Add_Click({
+    $dlg=New-Object Windows.Forms.FolderBrowserDialog
+    try {
+        if($dlg.ShowDialog() -eq 'OK'){
+            $pathBox.Text=$dlg.SelectedPath
+            $pathHint.Text='تم اختيار المسار يدوياً';$pathHint.ForeColor=$muted
+        }
+    }finally{$dlg.Dispose()}
+})
+# Read-only detection, using exactly the updater's executable name.
+# Do not select arbitrarily when multiple distinct installations are open.
+function Get-LiveMorabaaPaths {
+    $exeName='Morabaa 7.exe'
+    $paths=@()
+    foreach($proc in Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exeName)) -ErrorAction SilentlyContinue){
+        try{if($proc.Path){$paths+=$proc.Path}}catch{}
+    }
+    try{
+        foreach($proc in Get-CimInstance -ClassName Win32_Process -Filter "Name = '$exeName'" -OperationTimeoutSec 3 -ErrorAction Stop){
+            if($proc.ExecutablePath){$paths+=$proc.ExecutablePath}
+        }
+    }catch{}
+    @($paths | Where-Object {
+        (Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction SilentlyContinue) -and ([IO.Path]::GetFileName($_) -ieq $exeName)
+    } | Sort-Object -Unique)
+}
+function Set-DetectedMorabaaPath([string[]]$Paths) {
+    if($Paths.Count -eq 1){
+        $pathBox.Text=Split-Path -Parent $Paths[0]
+        $pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDark.DrawUtil]::Green
+        return
+    }
+    $pathHint.ForeColor=[Drawing.Color]::Gold
+    if($Paths.Count -eq 0){
+        $pathHint.Text='لم يتم العثور على البرنامج — شغّله وحاول مجدداً'
+    }else{
+        $pathHint.Text='يوجد أكثر من مسار — اختر المسار الصحيح يدوياً'
+    }
+}
+$detect.Add_Click({
+    $detect.Enabled=$false;$start.Enabled=$false;$browse.Enabled=$false
+    $pathHint.Text='جاري البحث عن البرنامج المفتوح...';$pathHint.ForeColor=$muted
+    $form.Refresh()
+    try{Set-DetectedMorabaaPath @(Get-LiveMorabaaPaths)}
+    catch{$pathHint.Text='تعذر اكتشاف المسار — استخدم الاختيار اليدوي';$pathHint.ForeColor=[Drawing.Color]::Gold}
+    finally{$detect.Enabled=$true;$start.Enabled=$true;$browse.Enabled=$true}
+})
+$tagLabel=New-Label $form 'الإصدار — اتركه فارغاً للأحدث' 368 301 328 23 10 $true
 $tagPanel=New-Object MorabaaUiDark.RoundPanel;$tagPanel.SetBounds(368,328,328,35);$tagPanel.BackColor=$surface;$form.Controls.Add($tagPanel)
 $tagBox=New-Object Windows.Forms.TextBox;$tagBox.SetBounds(10,7,307,26);$tagBox.Font=$font;$tagBox.BorderStyle='None';$tagBox.BackColor=$surface;$tagBox.ForeColor=$ink;$tagPanel.Controls.Add($tagBox)
 $notice=New-Label $form 'احفظ العمل وأغلق البرنامج في الفرعيات قبل التحديث.' 24 301 328 62 10;$notice.ForeColor=$muted
@@ -282,7 +330,7 @@ function Show-EngineMessage([string]$message,[Drawing.Color]$color=$white) {
             if($line -match '#'){continue}
         }
         if($line -match 'Verified (LAN update|GitHub download|cached download)'){$downloadBar.Value=100;$downloadLabel.Text='التحميل: 100% — تم التحقق';$etaLabel.Text='المتبقي: 0'}
-        if($line -match 'Automatically detected: (.+)$'){$pathBox.Text=$Matches[1]}
+        if($line -match 'Automatically detected: (.+)$'){$pathBox.Text=Split-Path -Parent $Matches[1];$pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDark.DrawUtil]::Green}
         if($line -match 'Falling back to GitHub'){$downloadBar.Value=0;$downloadLabel.Text='التحميل من GitHub';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'}
         $c=$color
         if($line -match 'UPDATE FAILED|ROLLBACK INCOMPLETE'){$c=[Drawing.Color]::LightCoral}
@@ -329,7 +377,7 @@ $timer.Add_Tick({
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false
-            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$tagBox.Enabled=$true
+            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true
         }
     } catch {Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
     finally{if($state.Running){$timer.Start()}}
@@ -348,7 +396,7 @@ $start.Add_Click({
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
         $state.Job=$ps.BeginInvoke();$state.Running=$true
-        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$tagBox.Enabled=$false
+        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
     }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
@@ -363,6 +411,13 @@ if($SmokeTest){
     if($mainRadio.Checked -or -not $branchRadio.Checked){throw 'Branch selection failed'}
     $mainRadio.Checked=$true
     if(-not $mainRadio.Checked -or $branchRadio.Checked){throw 'Main selection failed'}
+    Set-DetectedMorabaaPath @('C:\Test Morabaa\Morabaa 7.exe')
+    if($pathBox.Text -ne 'C:\Test Morabaa'){throw 'Path detection display failed'}
+    Set-DetectedMorabaaPath @()
+    if($pathBox.Text -ne 'C:\Test Morabaa'){throw 'Empty discovery overwrote the path'}
+    Set-DetectedMorabaaPath @('C:\Test Morabaa\Morabaa 7.exe','D:\Other\Morabaa 7.exe')
+    if($pathBox.Text -ne 'C:\Test Morabaa'){throw 'Multiple discovery overwrote the path'}
+    $pathBox.Clear();$pathHint.Text='شغّل برنامج المربع ثم اضغط اكتشاف المسار';$pathHint.ForeColor=$muted
     Show-EngineMessage 'STEP: Download and verify update'
     Show-EngineMessage ' 75 183.8M 75 137.8M 0 0 8.5M 0 00:21 00:15 00:06 8.4M'
     if($phaseBar.Value -ne 23 -or $downloadBar.Value -ne 75){throw 'Progress rendering test failed'}
