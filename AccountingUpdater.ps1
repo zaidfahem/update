@@ -121,7 +121,7 @@ function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optiona
             return & $Action
         }
         catch {
-            if ($_.Exception.Data.Contains('RollbackIncomplete')) { throw }
+            if ($_.Exception.Data.Contains('RollbackIncomplete') -or $_.Exception.Data.Contains('VersionBlocked')) { throw }
             Write-Warning "$Name failed: $($_.Exception.Message)"
             $prompt = if ($Optional) { 'Enter = retry this step, 0 = skip this step' } else { 'Enter = retry this step, 0 = cancel update' }
             do { $choice = (Read-UpdaterInput $prompt).Trim() } while ($choice -ne '' -and $choice -ne '0')
@@ -566,11 +566,33 @@ try {
     }
 }
 
+# Morabaa 7 file versions use 7.0.<build>.<revision>; release tags use <build>.<revision>.
+function ConvertTo-MorabaaReleaseVersion([string]$Value) {
+    if ($Value -notmatch '^(?:v)?(?:7\.0\.)?([0-9]+)\.([0-9]+)$') { return $null }
+    $parsed = $null
+    if ([version]::TryParse(('{0}.{1}' -f $Matches[1], $Matches[2]), [ref]$parsed)) { return $parsed }
+    return $null
+}
+function Assert-MorabaaNotOlder([string]$Installed, [string]$Target, [string]$Source) {
+    $current = ConvertTo-MorabaaReleaseVersion $Installed
+    $next = ConvertTo-MorabaaReleaseVersion $Target
+    $reason = $null
+    if ($null -eq $current) { $reason = "Cannot determine installed Morabaa version '$Installed'. Update stopped for safety." }
+    elseif ($null -eq $next) { $reason = "Cannot determine $Source version '$Target'. Update stopped for safety." }
+    elseif ($next -lt $current) { $reason = "Downgrade blocked: installed $Installed, $Source $Target." }
+    if ($reason) {
+        $errorObject = New-Object System.InvalidOperationException($reason)
+        $errorObject.Data['VersionBlocked'] = $true
+        throw $errorObject
+    }
+}
+
 # Return only published, stable releases with an uploaded, verifiable package.
 function Get-AvailableReleaseTags {
     $api='https://api.github.com/repos/zaidfahem/update/releases'
     $headers=@{'Accept'='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
     $seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $ordered=New-Object 'System.Collections.Generic.List[object]'
     for($page=1;$page -le 20;$page++){
         $response=Invoke-RestMethod -Uri ($api+'?per_page=100&page='+$page) -Headers $headers -UserAgent 'MorabaaUpdater/3.0' -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
         $releases=@($response | Where-Object { $_ })
@@ -579,29 +601,40 @@ function Get-AvailableReleaseTags {
             $assets=@($release.assets | Where-Object {$_.name -ceq 'Morabaa7.zip' -and $_.state -eq 'uploaded'})
             if($assets.Count -ne 1 -or -not $assets[0].PSObject.Properties['digest'] -or $assets[0].digest -notmatch '^sha256:[a-fA-F0-9]{64}$' -or [long]$assets[0].size -le 0){continue}
             $tag=[string]$release.tag_name
-            if(-not [string]::IsNullOrWhiteSpace($tag) -and $seen.Add($tag)){Write-Output $tag}
+            $version=ConvertTo-MorabaaReleaseVersion $tag
+            if($null -ne $version -and $seen.Add($tag)){$ordered.Add([pscustomobject]@{Tag=$tag;Version=$version})}
         }
         if($releases.Count -lt 100){break}
     }
+    foreach($item in ($ordered | Sort-Object -Property @{Expression={$_.Version};Descending=$true},@{Expression={$_.Tag};Descending=$true})){Write-Output $item.Tag}
 }
 function Select-UpdateReleaseTag {
     if($UiContext){return [string]$UiContext.SelectedRelease}
     $tags=@()
-    try{$tags=@(Get-AvailableReleaseTags)}catch{Write-Warning 'Unable to list releases. Press Enter to use GitHub latest, or retry the download step if it fails.'}
+    $tags=@(Get-AvailableReleaseTags)
+    if($tags.Count -eq 0){throw 'No verified numeric releases available.'}
     Write-Host 'Available releases:' -ForegroundColor Cyan
     for($i=0;$i -lt $tags.Count;$i++){Write-Host ("  {0}. {1}" -f ($i+1),$tags[$i])}
     $choice=(Read-UpdaterInput 'Select release number (Enter = latest)').Trim()
-    if($choice -eq ''){return ''}
+    if($choice -eq ''){return $tags[0]}
     $index=0
-    if(-not [int]::TryParse($choice,[ref]$index) -or $index -lt 1 -or $index -gt $tags.Count){throw 'Choose a number from the release list or press Enter for GitHub latest.'}
+    if(-not [int]::TryParse($choice,[ref]$index) -or $index -lt 1 -or $index -gt $tags.Count){throw 'Choose a number from the release list or press Enter for the highest verified version.'}
     return $tags[$index-1]
 }
 function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
     $repo = 'zaidfahem/update'
     $tag = Select-UpdateReleaseTag
+    if (-not $tag) {
+        $available = @(Get-AvailableReleaseTags)
+        if ($available.Count -eq 0) { throw 'No verified numeric releases available.' }
+        $tag = $available[0]
+    }
+    $installedVersion = Get-MorabaaVersion (Join-Path $InstallRoot 'Morabaa 7.exe')
+    Assert-MorabaaNotOlder $installedVersion $tag 'selected release'
+    Write-Host "Version check: installed $installedVersion; selected $tag" -ForegroundColor Cyan
     $assetName = 'Morabaa7.zip'
     $api = "https://api.github.com/repos/$repo/releases"
-    $lookup = if ($tag) { "$api/tags/$([Uri]::EscapeDataString($tag))" } else { "$api/latest" }
+    $lookup = "$api/tags/$([Uri]::EscapeDataString($tag))"
     $headers = @{ 'Accept'='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28' }
     $release = Invoke-RestMethod -Uri $lookup -Headers $headers -UserAgent 'MorabaaUpdater/3.0' -UseBasicParsing -TimeoutSec 60
     if ($release.draft -or $release.prerelease) { throw 'Draft and prerelease builds are not permitted.' }
@@ -614,6 +647,8 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot)
     $expectedHash = $Matches[1].ToUpperInvariant()
     $expectedSize = [long]$asset.size
     $actualTag = [string]$release.tag_name
+    if ($actualTag -cne $tag) { throw 'GitHub returned a different release tag.' }
+    Assert-MorabaaNotOlder $installedVersion $actualTag 'release'
     $downloadUrl = "https://github.com/$repo/releases/download/$([Uri]::EscapeDataString($actualTag))/$assetName"
 
     # Fixed cache folder so resumed or completed downloads are always found
@@ -897,6 +932,7 @@ try {
     Assert-PlainTree $extract
     $exeMatches = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Force | Where-Object { $_.Name -ieq $exeName })
     if ($exeMatches.Count -ne 1) { throw 'ZIP must contain exactly one matching EXE.' }
+    Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) (Get-MorabaaVersion $exeMatches[0].FullName) 'actual ZIP executable'
     $payload = $exeMatches[0].DirectoryName
     $cursor = $extract
     while ($cursor -ine $payload) {
@@ -969,6 +1005,7 @@ try {
     }
 
     Invoke-UpdateStep 'Update files (with automatic rollback)' {
+        Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) (Get-MorabaaVersion (Join-Path $payload $exeName)) 'actual ZIP executable'
         Invoke-TransactionalUpdate $payload $root $work $configPath $payloadExes
     }
 
@@ -980,6 +1017,7 @@ try {
     Invoke-UpdateStep 'Clean temporary files' { Clear-SuccessTemp $work $zip } -Optional
     Invoke-UpdateStep 'Start Morabaa' { Start-UpdatedMorabaa $exePath $root } -Optional
 } catch {
+    if ($UiContext -and $_.Exception.Data.Contains('VersionBlocked')) { $UiContext.VersionBlocked = $_.Exception.Message }
     Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
     if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
