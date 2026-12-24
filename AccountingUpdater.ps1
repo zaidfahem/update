@@ -566,9 +566,39 @@ try {
     }
 }
 
+# Return only published, stable releases with an uploaded, verifiable package.
+function Get-AvailableReleaseTags {
+    $api='https://api.github.com/repos/zaidfahem/update/releases'
+    $headers=@{'Accept'='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+    $seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    for($page=1;$page -le 20;$page++){
+        $response=Invoke-RestMethod -Uri ($api+'?per_page=100&page='+$page) -Headers $headers -UserAgent 'MorabaaUpdater/3.0' -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
+        $releases=@($response | Where-Object { $_ })
+        foreach($release in $releases){
+            if($release.draft -or $release.prerelease){continue}
+            $assets=@($release.assets | Where-Object {$_.name -ceq 'Morabaa7.zip' -and $_.state -eq 'uploaded'})
+            if($assets.Count -ne 1 -or -not $assets[0].PSObject.Properties['digest'] -or $assets[0].digest -notmatch '^sha256:[a-fA-F0-9]{64}$' -or [long]$assets[0].size -le 0){continue}
+            $tag=[string]$release.tag_name
+            if(-not [string]::IsNullOrWhiteSpace($tag) -and $seen.Add($tag)){Write-Output $tag}
+        }
+        if($releases.Count -lt 100){break}
+    }
+}
+function Select-UpdateReleaseTag {
+    if($UiContext){return [string]$UiContext.SelectedRelease}
+    $tags=@()
+    try{$tags=@(Get-AvailableReleaseTags)}catch{Write-Warning 'Unable to list releases. Press Enter to use GitHub latest, or retry the download step if it fails.'}
+    Write-Host 'Available releases:' -ForegroundColor Cyan
+    for($i=0;$i -lt $tags.Count;$i++){Write-Host ("  {0}. {1}" -f ($i+1),$tags[$i])}
+    $choice=(Read-UpdaterInput 'Select release number (Enter = latest)').Trim()
+    if($choice -eq ''){return ''}
+    $index=0
+    if(-not [int]::TryParse($choice,[ref]$index) -or $index -lt 1 -or $index -gt $tags.Count){throw 'Choose a number from the release list or press Enter for GitHub latest.'}
+    return $tags[$index-1]
+}
 function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
     $repo = 'zaidfahem/update'
-    $tag = (Read-UpdaterInput 'Release tag (e.g. 684.5; Enter for latest)').Trim()
+    $tag = Select-UpdateReleaseTag
     $assetName = 'Morabaa7.zip'
     $api = "https://api.github.com/repos/$repo/releases"
     $lookup = if ($tag) { "$api/tags/$([Uri]::EscapeDataString($tag))" } else { "$api/latest" }
@@ -767,7 +797,47 @@ function Start-UpdatedMorabaa([string]$ExePath, [string]$InstallRoot) {
     } catch { throw "Files were updated successfully, but automatic launch failed: $($_.Exception.Message). Open Morabaa manually if you skip this step." }
 }
 
+# Full old-folder ZIP is optional; the SQL backup and transaction snapshot are not.
+function New-PreviousAppArchive([string]$Root,[string]$Work,[string]$AppVersion,[string]$BackupFolder){
+    $null=New-Item -ItemType Directory -Path $BackupFolder -Force
+    $tag=(Get-Date -Format 'yyyyMMdd_HHmmss')+'_'+[Guid]::NewGuid().ToString('N').Substring(0,8)
+    $base=Split-Path -Leaf $Root
+    $verTag=if($AppVersion){"_v$AppVersion"}else{''}
+    $previousZip=Join-Path $BackupFolder ($base+$verTag+'_before_'+$tag+'.zip')
+    $partialZip=$previousZip+'.partial'
+    # Short staging name under the existing temporary workspace.
+    $stage=Join-Path $Work ('b_'+[Guid]::NewGuid().ToString('N').Substring(0,8))
+    $null=New-Item -ItemType Directory -Path $stage
+    $excluded=@('Agent4')
+    $chrome=Join-Path $Root '.chrome-session'
+    if(Test-Path -LiteralPath $chrome -PathType Container){
+        $chromeItem=Get-Item -LiteralPath $chrome -Force
+        if(-not ($chromeItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            foreach($profile in @(Get-ChildItem -LiteralPath $chrome -Directory -Force)){
+                if($profile.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
+                $cache=Join-Path $profile.FullName 'Service Worker\CacheStorage'
+                if(Test-Path -LiteralPath $cache -PathType Container){$excluded+=$cache}
+            }
+        }
+    }
+    Write-Host "Compressing current app folder (excluding Agent4 and Chrome CacheStorage only): $previousZip..." -ForegroundColor Cyan
+    try{
+        & robocopy.exe $Root $stage /E /COPY:DAT /DCOPY:DAT /XD @excluded /R:1 /W:1 /XJ /NP /NFL /NDL | Out-Null
+        if($LASTEXITCODE -ge 8){throw "Backup staging robocopy failed (code $LASTEXITCODE)."}
+        # ZipFile includes hidden files, unlike Compress-Archive.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($stage,$partialZip,[IO.Compression.CompressionLevel]::Optimal,$false)
+        $archive=[IO.Compression.ZipFile]::OpenRead($partialZip)
+        try{if($archive.Entries.Count -eq 0){throw 'Old-folder ZIP is empty.'}}finally{$archive.Dispose()}
+        Move-Item -LiteralPath $partialZip -Destination $previousZip -ErrorAction Stop
+        Write-Host "Old files archived: $previousZip" -ForegroundColor Green
+        return $previousZip
+    }finally{
+        if(Test-Path -LiteralPath $partialZip -PathType Leaf){Remove-Item -LiteralPath $partialZip -Force -ErrorAction SilentlyContinue}
+    }
+}
 $previous = $null
+$archiveWarning = $false
 $root = $null
 $work = $null
 $backup = $null
@@ -885,25 +955,14 @@ try {
         }
         $backup = Invoke-UpdateStep 'SQL backup (re-enter password on retry)' { New-VerifiedSqlBackup $root $appVersion }
 
-        $previous = Invoke-UpdateStep 'Archive previous application folder' {
-        # Compress existing app folder BEFORE overwriting files (excluding Agent4)
-        $driveRoot = [IO.Path]::GetPathRoot($root)
-        $backupFolder = Join-Path $driveRoot 'Backup Before Update'
-        if (-not (Test-Path -LiteralPath $backupFolder -PathType Container)) {
-            $null = New-Item -ItemType Directory -Path $backupFolder -Force
-        }
-        $tag = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + [Guid]::NewGuid().ToString('N').Substring(0,8)
-        $base = Split-Path -Leaf $root
-        $verTag = if ($appVersion) { "_v$appVersion" } else { '' }
-        $previousZip = Join-Path $backupFolder ($base + $verTag + '_before_' + $tag + '.zip')
-        Write-Host "Compressing current app folder (excluding Agent4) to: $previousZip..." -ForegroundColor Cyan
-        $zipStage = Join-Path $work ('backup_stage_' + [Guid]::NewGuid().ToString('N'))
-        $null = New-Item -ItemType Directory -Path $zipStage -Force
-        & robocopy.exe $root $zipStage /E /COPY:DAT /DCOPY:DAT /XD "Agent4" /R:1 /W:1 /XJ /NP /NFL /NDL | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "Backup staging robocopy failed (code $LASTEXITCODE)." }
-        Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $previousZip -Force
-        Write-Host "Old files archived: $previousZip" -ForegroundColor Green
-        $previousZip
+        Write-Host 'STEP: Archive previous application folder' -ForegroundColor Cyan
+        try {
+            $backupFolder = Join-Path ([IO.Path]::GetPathRoot($root)) 'Backup Before Update'
+            $previous = New-PreviousAppArchive $root $work $appVersion $backupFolder
+        } catch {
+            $archiveWarning=$true
+            if($UiContext){$UiContext.ArchiveWarning=$true}
+            Write-Warning "Optional old-folder ZIP failed: $($_.Exception.Message). Continuing; the verified SQL backup and mandatory file rollback snapshot are still required."
         }
     } else {
         Write-Host 'BRANCH mode: Skipping SQL backup and full folder ZIP; keeping verified rollback copies of all affected files.' -ForegroundColor Cyan
@@ -928,6 +987,16 @@ try {
     if (-not $success -and $work) { Write-Host "Temporary workspace retained for troubleshooting: $work" }
     if (-not $success -and $zip) { Write-Host "Downloaded ZIP retained for retry: $zip" }
     if ($UiContext) { $UiContext.Result = $success }
-    else { $null = Read-UpdaterInput 'Press Enter to exit' }
+    else {
+        if($success){
+            try{
+                Add-Type -AssemblyName System.Windows.Forms
+                $body=if($archiveWarning){'Update completed; optional full-folder ZIP failed. See the log.'}else{'Morabaa 7 update completed. Verify the program opens correctly.'}
+                $icon=if($archiveWarning){'Warning'}else{'Information'}
+                [void][Windows.Forms.MessageBox]::Show($body,'Morabaa 7 Updater','OK',$icon)
+            }catch{Write-Warning 'Completion popup unavailable; see the completion message above.'}
+        }
+        $null = Read-UpdaterInput 'Press Enter to exit'
+    }
 }
 if (-not $success -and -not $UiContext) { exit 1 }
