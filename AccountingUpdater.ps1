@@ -74,6 +74,25 @@ function Get-UpdateTarget([string]$Root, [string]$RelativePath) {
     if ($path -ieq $Root -or -not (Test-Within $path $Root)) { throw "Unsafe file path: $RelativePath" }
     return $path
 }
+# Only change the ReadOnly, Hidden and System flags on the exact target file.
+# Do not change ACLs, ownership, unrelated files or directory attributes.
+function Get-UpdateFileProtection([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe file: $Path" }
+    return ([int]$item.Attributes -band 7)
+}
+function Set-UpdateFileProtection([string]$Path, [int]$Flags) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe file: $Path" }
+    $current = [int]$item.Attributes
+    if (($current -band 7) -eq ($Flags -band 7)) { return }
+    $next = ($current -band (-bnot 7)) -bor ($Flags -band 7)
+    # Normal is only valid when no other flags are set.
+    if ($next -ne 128) { $next = $next -band (-bnot 128) }
+    if ($next -eq 0) { $next = 128 }
+    $item.Attributes = [IO.FileAttributes]$next
+    if ((Get-UpdateFileProtection $Path) -ne ($Flags -band 7)) { throw "Unable to set file attributes: $Path" }
+}
 function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Work, [string]$ConfigPath, [string[]]$TargetExes) {
     Assert-PlainTree $Root
     Assert-PlainTree $Payload
@@ -103,7 +122,9 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
         $old = Test-Path -LiteralPath $dest -PathType Leaf
         $original = $null
         $oldHash = $null
+        $oldProtection = 0
         if ($old) {
+            $oldProtection = Get-UpdateFileProtection $dest
             $original = Get-UpdateTarget $snapshotDir $rel
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $original) -Force
             Copy-Item -LiteralPath $dest -Destination $original -Force -ErrorAction Stop
@@ -114,7 +135,7 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
         }
         $plan.Add([pscustomobject]@{
             Relative=$rel; Source=$file.FullName; Destination=$dest
-            Existed=$old; Original=$original; OriginalHash=$oldHash
+            Existed=$old; Original=$original; OriginalHash=$oldHash; OriginalProtection=$oldProtection
             NewHash=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
         })
     }
@@ -137,8 +158,10 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
                     throw "Original file changed since snapshot: $($entry.Relative)"
                 }
             } elseif (Test-Path -LiteralPath $entry.Destination) { throw "Unexpected file appeared: $($entry.Relative)" }
-            $touched.Add($entry) # Include partial writes in rollback.
+            $touched.Add($entry) # Include partial writes and attribute changes in rollback.
+            if ($entry.Existed) { Set-UpdateFileProtection $entry.Destination 0 }
             Copy-Item -LiteralPath $entry.Source -Destination $entry.Destination -Force -ErrorAction Stop
+            if ($entry.Existed) { Set-UpdateFileProtection $entry.Destination $entry.OriginalProtection }
             if ((Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash -ne $entry.NewHash) {
                 throw "Updated file hash mismatch: $($entry.Relative)"
             }
@@ -166,9 +189,12 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
                 }
                 if ($entry.Existed) {
                     if ((Get-FileHash -LiteralPath $entry.Original -Algorithm SHA256).Hash -ne $entry.OriginalHash) { throw 'Rollback backup hash mismatch.' }
+                    if (Test-Path -LiteralPath $dest -PathType Leaf) { Set-UpdateFileProtection $dest 0 }
                     Copy-Item -LiteralPath $entry.Original -Destination $dest -Force -ErrorAction Stop
+                    Set-UpdateFileProtection $dest $entry.OriginalProtection
                     if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $entry.OriginalHash) { throw 'Restored file hash mismatch.' }
                 } elseif (Test-Path -LiteralPath $dest -PathType Leaf) {
+                    Set-UpdateFileProtection $dest 0
                     Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
                     if (Test-Path -LiteralPath $dest) { throw 'New file was not removed.' }
                 }
