@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # Owner-drawn lightweight WinForms controls; no external dependencies.
-if (-not ('MorabaaUiDark.ModeCard' -as [type])) {
+if (-not ('MorabaaUiDarkV3.ModeCard' -as [type])) {
 Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System;
 using System.Drawing;
@@ -14,7 +14,7 @@ using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Drawing.Text;
-namespace MorabaaUiDark {
+namespace MorabaaUiDarkV3 {
     public static class Dpi {
         [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -33,6 +33,26 @@ namespace MorabaaUiDark {
         public static void FocusWindow(IntPtr hwnd){try{SetForegroundWindow(hwnd);}catch{}}
         public static void DarkTitle(IntPtr hwnd){
             try{int value=1;if(DwmSetWindowAttribute(hwnd,20,ref value,4)!=0)DwmSetWindowAttribute(hwnd,19,ref value,4);}catch{}
+        }
+    }
+    public sealed class InputFocusForm : Form {
+        public TextBox EntryBox { get; set; }
+        protected override void OnShown(EventArgs e) {
+            // The focus operation is optional; failure must never interrupt login.
+            try {
+                TextBox entry = EntryBox;
+                if (entry != null && !entry.IsDisposed && entry.CanSelect) {
+                    BringToFront();
+                    Activate();
+                    if (TopMost) Dpi.FocusWindow(Handle);
+                    ActiveControl = entry;
+                    entry.Select();
+                    entry.Focus();
+                }
+            } catch (Exception ex) {
+                System.Diagnostics.Debug.WriteLine("Login focus: " + ex.Message);
+            }
+            base.OnShown(e);
         }
     }
     public static class DrawUtil {
@@ -135,10 +155,10 @@ namespace MorabaaUiDark {
 '@
 }
 
-$dpiPrevious=[MorabaaUiDark.Dpi]::Enable()
+$dpiPrevious=[MorabaaUiDarkV3.Dpi]::Enable()
 try {
 [Windows.Forms.Application]::EnableVisualStyles()
-$dpiScale=[MorabaaUiDark.Dpi]::Scale()
+$dpiScale=[MorabaaUiDarkV3.Dpi]::Scale()
 $blue=[Drawing.Color]::FromArgb(11,18,24)
 $green=[Drawing.Color]::FromArgb(16,132,87)
 $ink=[Drawing.Color]::FromArgb(239,244,246)
@@ -150,7 +170,7 @@ $white=[Drawing.Color]::FromArgb(235,245,242)
 function Scale-ChildControls($parent,[float]$factor) {
     foreach($c in @($parent.Controls)){
         $c.SetBounds([int][Math]::Round($c.Left*$factor),[int][Math]::Round($c.Top*$factor),[int][Math]::Round($c.Width*$factor),[int][Math]::Round($c.Height*$factor))
-        if($c -is [MorabaaUiDark.RoundPanel]){$c.Radius=[int][Math]::Round($c.Radius*$factor)}
+        if($c -is [MorabaaUiDarkV3.RoundPanel]){$c.Radius=[int][Math]::Round($c.Radius*$factor)}
         if($c.HasChildren){Scale-ChildControls $c $factor}
     }
 }
@@ -166,8 +186,8 @@ function Apply-DpiLayout($window) {
     $window.ClientSize=New-Object Drawing.Size($clientW,$clientH)
     if($clientW -lt $w -or $clientH -lt $h){$window.AutoScroll=$true;$window.AutoScrollMinSize=New-Object Drawing.Size($w,$h)}
     $window.ResumeLayout($true)
-    $window.Add_HandleCreated({param($sender,$eventArgs)[MorabaaUiDark.Dpi]::DarkTitle($sender.Handle)})
-    if($window.IsHandleCreated){[MorabaaUiDark.Dpi]::DarkTitle($window.Handle)}
+    $window.Add_HandleCreated({param($sender,$eventArgs)[MorabaaUiDarkV3.Dpi]::DarkTitle($sender.Handle)})
+    if($window.IsHandleCreated){[MorabaaUiDarkV3.Dpi]::DarkTitle($window.Handle)}
 }
 $font=New-Object Drawing.Font('Segoe UI',10)
 function New-Label($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[int]$size=10,[bool]$bold=$false) {
@@ -179,13 +199,13 @@ function New-Label($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[int]$s
     $parent.Controls.Add($l);return $l
 }
 function New-Button($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[Drawing.Color]$color=$green) {
-    $b=New-Object MorabaaUiDark.RoundButton
+    $b=New-Object MorabaaUiDarkV3.RoundButton
     $b.SetBounds($x,$y,$w,$h);$b.Text=$text;$b.Font=$font
     $b.FlatStyle='Flat';$b.FlatAppearance.BorderSize=0;$b.BackColor=$color;$b.ForeColor=$white
     $parent.Controls.Add($b);return $b
 }
 function New-InputDialog([string]$title,[string]$message,[bool]$secret,[bool]$gate=$false) {
-    $d=New-Object Windows.Forms.Form
+    $d=New-Object MorabaaUiDarkV3.InputFocusForm
     $d.Text=$title;$d.ClientSize=New-Object Drawing.Size(470,190)
     $d.StartPosition='CenterScreen';$d.FormBorderStyle='FixedDialog';$d.MaximizeBox=$false;$d.MinimizeBox=$false;$d.BackColor=$canvas
     $l=New-Label $d $message 20 12 430 65 10 $true
@@ -198,19 +218,7 @@ function New-InputDialog([string]$title,[string]$message,[bool]$secret,[bool]$ga
     $d.AcceptButton=$ok;$d.CancelButton=$cancel
     $d.ActiveControl=$entryBox
     if($gate){$d.TopMost=$true}
-    $d.Tag=$entryBox
-    $d.Add_Shown({
-        param($sender,$eventArgs)
-        if($sender -isnot [Windows.Forms.Form]){return}
-        $entry=$sender.Tag
-        if($entry -isnot [Windows.Forms.TextBox] -or $entry.IsDisposed){return}
-        $sender.BringToFront()
-        $sender.Activate()
-        if($sender.TopMost){[MorabaaUiDark.Dpi]::FocusWindow($sender.Handle)}
-        $sender.ActiveControl=$entry
-        $entry.Select()
-        [void]$entry.Focus()
-    })
+    $d.EntryBox=$entryBox
     Apply-DpiLayout $d
     try {
         if($d.ShowDialog() -ne [Windows.Forms.DialogResult]::OK){return $null}
@@ -233,15 +241,15 @@ $form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(720,
 $form.FormBorderStyle='FixedSingle';$form.MaximizeBox=$false;$form.BackColor=$canvas;$form.Font=$font
 $form.AutoScaleMode='None'
 $header=New-Object Windows.Forms.Panel;$header.SetBounds(0,0,720,83);$header.BackColor=$surface;$form.Controls.Add($header)
-$mark=New-Object MorabaaUiDark.RefreshIcon;$mark.SetBounds(24,18,48,48);$header.Controls.Add($mark)
+$mark=New-Object MorabaaUiDarkV3.RefreshIcon;$mark.SetBounds(24,18,48,48);$header.Controls.Add($mark)
 $h=New-Label $header 'Morabaa 7 Updater' 86 15 610 30 20 $true;$h.TextAlign='MiddleLeft'
 $sub=New-Label $header 'أداة تحديث برنامج المربع' 86 46 610 23 10;$sub.ForeColor=$muted;$sub.TextAlign='MiddleLeft'
 $modeLabel=New-Label $form 'نوع الحاسبة' 24 91 672 24 11 $true
-$mainRadio=New-Object MorabaaUiDark.ModeCard;$mainRadio.SetBounds(24,119,328,100);$mainRadio.Title='رئيسية';$mainRadio.Subtitle='بكب وتحديث';$mainRadio.Server=$true;$mainRadio.AccessibleName='رئيسية';$form.Controls.Add($mainRadio);$mainRadio.Checked=$true
-$branchRadio=New-Object MorabaaUiDark.ModeCard;$branchRadio.SetBounds(368,119,328,100);$branchRadio.Title='فرعية';$branchRadio.Subtitle='تحديث الملفات';$branchRadio.Server=$false;$branchRadio.AccessibleName='فرعية';$form.Controls.Add($branchRadio)
+$mainRadio=New-Object MorabaaUiDarkV3.ModeCard;$mainRadio.SetBounds(24,119,328,100);$mainRadio.Title='رئيسية';$mainRadio.Subtitle='بكب وتحديث';$mainRadio.Server=$true;$mainRadio.AccessibleName='رئيسية';$form.Controls.Add($mainRadio);$mainRadio.Checked=$true
+$branchRadio=New-Object MorabaaUiDarkV3.ModeCard;$branchRadio.SetBounds(368,119,328,100);$branchRadio.Title='فرعية';$branchRadio.Subtitle='تحديث الملفات';$branchRadio.Server=$false;$branchRadio.AccessibleName='فرعية';$form.Controls.Add($branchRadio)
 $pathLabel=New-Label $form 'مسار البرنامج' 475 227 221 23 10 $true
 $pathHint=New-Label $form 'شغّل برنامج المربع ثم اضغط اكتشاف المسار' 24 227 441 23 9;$pathHint.ForeColor=$muted;$pathHint.TextAlign='MiddleLeft'
-$pathPanel=New-Object MorabaaUiDark.RoundPanel;$pathPanel.SetBounds(258,254,438,36);$pathPanel.BackColor=$surface;$form.Controls.Add($pathPanel)
+$pathPanel=New-Object MorabaaUiDarkV3.RoundPanel;$pathPanel.SetBounds(258,254,438,36);$pathPanel.BackColor=$surface;$form.Controls.Add($pathPanel)
 $pathBox=New-Object Windows.Forms.TextBox;$pathBox.SetBounds(10,8,418,27);$pathBox.Font=$font;$pathBox.BorderStyle='None';$pathBox.BackColor=$surface;$pathBox.ForeColor=$ink;$pathPanel.Controls.Add($pathBox)
 $browse=New-Button $form 'اختيار يدوي' 24 254 105 36 $secondary
 $detect=New-Button $form 'اكتشاف المسار' 139 254 109 36 $green
@@ -274,7 +282,7 @@ function Get-LiveMorabaaPaths {
 function Set-DetectedMorabaaPath([string[]]$Paths) {
     if($Paths.Count -eq 1){
         $pathBox.Text=Split-Path -Parent $Paths[0]
-        $pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDark.DrawUtil]::Green
+        $pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDarkV3.DrawUtil]::Green
         return
     }
     $pathHint.ForeColor=[Drawing.Color]::Gold
@@ -293,7 +301,7 @@ $detect.Add_Click({
     finally{$detect.Enabled=$true;$start.Enabled=(-not $releaseState.Running);$browse.Enabled=$true}
 })
 $tagLabel=New-Label $form 'اختر إصدار التحديث' 368 301 328 23 10 $true
-$tagPanel=New-Object MorabaaUiDark.RoundPanel;$tagPanel.SetBounds(368,328,328,35);$tagPanel.BackColor=$surface;$form.Controls.Add($tagPanel)
+$tagPanel=New-Object MorabaaUiDarkV3.RoundPanel;$tagPanel.SetBounds(368,328,328,35);$tagPanel.BackColor=$surface;$form.Controls.Add($tagPanel)
 $tagBox=New-Object Windows.Forms.ComboBox;$tagBox.SetBounds(5,5,318,28);$tagBox.Font=$font;$tagBox.DropDownStyle='DropDownList';$tagBox.FlatStyle='Flat';$tagBox.BackColor=$surface;$tagBox.ForeColor=$ink;$tagBox.DropDownHeight=220;$tagBox.DrawMode='OwnerDrawFixed';$tagBox.ItemHeight=[int][Math]::Round(23*$dpiScale);$tagPanel.Controls.Add($tagBox)
 $tagBox.Add_DrawItem({
     param($sender,$eventArgs)
@@ -306,17 +314,17 @@ $tagBox.Add_DrawItem({
     $flags=[Windows.Forms.TextFormatFlags]::VerticalCenter -bor [Windows.Forms.TextFormatFlags]::NoPrefix -bor [Windows.Forms.TextFormatFlags]::EndEllipsis
     [Windows.Forms.TextRenderer]::DrawText($eventArgs.Graphics,$text,$sender.Font,$eventArgs.Bounds,$ink,$flags)
 })
-$latestLabel='أحدث إصدار حسب GitHub'
+$latestLabel='أحدث إصدار'
 [void]$tagBox.Items.Add($latestLabel);$tagBox.SelectedIndex=0
 $releaseStatus=New-Label $form 'جاري تحميل قائمة الإصدارات' 24 301 328 23 9;$releaseStatus.ForeColor=$muted
 $refreshReleases=New-Button $form 'تحديث القائمة' 24 328 324 35 $secondary
 $phaseLabel=New-Label $form 'جاهز للتحديث' 24 373 672 25 11 $true
-$phaseBar=New-Object MorabaaUiDark.ProgressTrack;$phaseBar.SetBounds(24,402,672,9);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
+$phaseBar=New-Object MorabaaUiDarkV3.ProgressTrack;$phaseBar.SetBounds(24,402,672,9);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
 $downloadLabel=New-Label $form 'التحميل: —' 454 417 242 24 10;$downloadLabel.ForeColor=$muted
 $speedLabel=New-Label $form 'السرعة: —' 231 417 211 24 10;$speedLabel.ForeColor=$muted
 $etaLabel=New-Label $form 'المتبقي: —' 24 417 195 24 10;$etaLabel.ForeColor=$muted
-$downloadBar=New-Object MorabaaUiDark.ProgressTrack;$downloadBar.SetBounds(24,445,672,9);$downloadBar.Maximum=100;$form.Controls.Add($downloadBar)
-$logPanel=New-Object MorabaaUiDark.RoundPanel;$logPanel.SetBounds(24,468,672,91);$logPanel.Radius=12;$logPanel.BackColor=$blue;$form.Controls.Add($logPanel)
+$downloadBar=New-Object MorabaaUiDarkV3.ProgressTrack;$downloadBar.SetBounds(24,445,672,9);$downloadBar.Maximum=100;$form.Controls.Add($downloadBar)
+$logPanel=New-Object MorabaaUiDarkV3.RoundPanel;$logPanel.SetBounds(24,468,672,91);$logPanel.Radius=12;$logPanel.BackColor=$blue;$form.Controls.Add($logPanel)
 $log=New-Object Windows.Forms.RichTextBox;$log.SetBounds(12,9,648,73);$log.BackColor=$blue;$log.ForeColor=$white
 $log.Font=New-Object Drawing.Font('Consolas',10);$log.ReadOnly=$true;$log.BorderStyle='None';$log.DetectUrls=$false;$log.WordWrap=$true
 $log.Text='Ready to update.'
@@ -404,7 +412,7 @@ function Show-EngineMessage([string]$message,[Drawing.Color]$color=$white) {
             if($line -match '#'){continue}
         }
         if($line -match 'Verified (LAN update|GitHub download|cached download)'){$downloadBar.Value=100;$downloadLabel.Text='التحميل: 100% — تم التحقق';$etaLabel.Text='المتبقي: 0'}
-        if($line -match 'Automatically detected: (.+)$'){$pathBox.Text=Split-Path -Parent $Matches[1];$pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDark.DrawUtil]::Green}
+        if($line -match 'Automatically detected: (.+)$'){$pathBox.Text=Split-Path -Parent $Matches[1];$pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDarkV3.DrawUtil]::Green}
         if($line -match 'Falling back to GitHub'){$downloadBar.Value=0;$downloadLabel.Text='التحميل من GitHub';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'}
         $c=$color
         if($line -match 'UPDATE FAILED|ROLLBACK INCOMPLETE'){$c=[Drawing.Color]::LightCoral}
@@ -510,4 +518,4 @@ if($SmokeTest){
 [void]$form.ShowDialog()
 $form.Dispose()
 
-} finally { [MorabaaUiDark.Dpi]::Restore($dpiPrevious) }
+} finally { [MorabaaUiDarkV3.Dpi]::Restore($dpiPrevious) }
