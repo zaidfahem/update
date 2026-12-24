@@ -347,13 +347,14 @@ function Start-ReleaseRefresh {
     if($state.Running -or $releaseState.Running){return}
     $ps=[PowerShell]::Create()
     try{
-        # Reuse the single verified engine function; no updater actions run here.
+        # Reuse only the verified version parser and release listing; no updater actions run here.
         $tokens=$null;$errors=$null
         $ast=[Management.Automation.Language.Parser]::ParseFile($EnginePath,[ref]$tokens,[ref]$errors)
         if($errors.Count){throw 'Cannot parse updater engine.'}
-        $fn=$ast.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-AvailableReleaseTags'},$false)
-        if($fn.Count -ne 1){throw 'Release list function is missing.'}
-        $null=$ps.AddScript($fn[0].Extent.Text+[Environment]::NewLine+'Get-AvailableReleaseTags')
+        $fn=$ast.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in @('ConvertTo-MorabaaReleaseVersion','Get-AvailableReleaseTags')},$false)
+        if($fn.Count -ne 2){throw 'Release list functions are missing.'}
+        $source=($fn | ForEach-Object {$_.Extent.Text}) -join [Environment]::NewLine
+        $null=$ps.AddScript($source+[Environment]::NewLine+'Get-AvailableReleaseTags')
         $releaseState.PS=$ps;$releaseState.Job=$ps.BeginInvoke();$releaseState.Running=$true
         $refreshReleases.Enabled=$false;$start.Enabled=$false;$releaseStatus.Text='جاري جلب الإصدارات...'
         $releaseTimer.Start()
@@ -457,6 +458,7 @@ $timer.Add_Tick({
             Drain-Engine
             $ok=($state.Context.Result -eq $true)
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
+            elseif($state.Context.VersionBlocked){$phaseLabel.Text='تم منع التحديث لحماية إصدار البرنامج'}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false
             $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
@@ -464,6 +466,8 @@ $timer.Add_Tick({
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
                 $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
                 [void][Windows.Forms.MessageBox]::Show($form,$msg,'اكتمل التحديث','OK',$icon)
+            }elseif($state.Context.VersionBlocked){
+                [void][Windows.Forms.MessageBox]::Show($form,('لا يمكن تثبيت إصدار أقدم من الموجود، أو تعذر التحقق من الإصدار.'+[Environment]::NewLine+$state.Context.VersionBlocked),'تم منع التحديث','OK','Warning')
             }
         }
     } catch {Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
@@ -477,7 +481,7 @@ $start.Add_Click({
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($mainRadio.Checked){''}else{'0'}
     $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
-    $context=[hashtable]::Synchronized(@{Presets=$presets;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false})
+    $context=[hashtable]::Synchronized(@{Presets=$presets;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
