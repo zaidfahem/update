@@ -5,11 +5,117 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+
+# Owner-drawn lightweight WinForms controls; no external dependencies.
+if (-not ('MorabaaUi.ModeCard' -as [type])) {
+Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+namespace MorabaaUi {
+    public static class DrawUtil {
+        public static GraphicsPath Round(RectangleF r,float radius) {
+            var p=new GraphicsPath(); float d=Math.Min(Math.Min(r.Width,r.Height),radius*2);
+            if(d<=0){p.AddRectangle(r);return p;}
+            p.AddArc(r.X,r.Y,d,d,180,90); p.AddArc(r.Right-d,r.Y,d,d,270,90);
+            p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);p.AddArc(r.X,r.Bottom-d,d,d,90,90);p.CloseFigure();return p;
+        }
+        public static void Fill(Graphics g,Brush b,RectangleF r,float radius) {using(var p=Round(r,radius))g.FillPath(b,p);}
+        public static void Border(Graphics g,Pen pen,RectangleF r,float radius) {using(var p=Round(r,radius))g.DrawPath(pen,p);}
+        public static void CenterText(Graphics g,string text,Font font,Brush brush,RectangleF r,bool rtl) {
+            using(var f=new StringFormat()){f.Alignment=StringAlignment.Center;f.LineAlignment=StringAlignment.Center;if(rtl)f.FormatFlags|=StringFormatFlags.DirectionRightToLeft;g.DrawString(text,font,brush,r,f);}
+        }
+        public static Color Green=Color.FromArgb(22,145,100);
+        public static Color Ink=Color.FromArgb(28,44,56);
+        public static Color Muted=Color.FromArgb(105,118,130);
+    }
+    public class ModeCard : RadioButton {
+        public string Title {get;set;}
+        public string Subtitle {get;set;}
+        public bool Server {get;set;}
+        private bool hover;
+        public ModeCard(){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);AutoCheck=true;Cursor=Cursors.Hand;TabStop=true;}
+        protected override void OnCheckedChanged(EventArgs e){base.OnCheckedChanged(e);Invalidate();}
+        protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;Invalidate();}
+        protected override void OnGotFocus(EventArgs e){base.OnGotFocus(e);Invalidate();}
+        protected override void OnLostFocus(EventArgs e){base.OnLostFocus(e);Invalidate();}
+        protected override void OnPaint(PaintEventArgs e){
+            Graphics g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent==null?Color.White:Parent.BackColor);
+            Color border=Checked?DrawUtil.Green:Color.FromArgb(218,225,231);
+            Color fill=Checked?Color.FromArgb(236,249,243):hover?Color.FromArgb(245,249,250):Color.White;
+            using(var b=new SolidBrush(fill))DrawUtil.Fill(g,b,new RectangleF(1,1,Width-3,Height-3),13);
+            using(var p=new Pen(border,Checked?2.2f:1.2f))DrawUtil.Border(g,p,new RectangleF(1.5f,1.5f,Width-4,Height-4),13);
+            Color icon=Checked?DrawUtil.Green:DrawUtil.Muted;
+            float x=Width/2f-14,y=12;
+            using(var p=new Pen(icon,2.0f)){p.StartCap=LineCap.Round;p.EndCap=LineCap.Round;p.LineJoin=LineJoin.Round;
+                if(Server){
+                    DrawUtil.Border(g,p,new RectangleF(x,y,28,11),3);DrawUtil.Border(g,p,new RectangleF(x,y+15,28,11),3);
+                    g.DrawLine(p,x+5,y+5,x+7,y+5);g.DrawLine(p,x+5,y+20,x+7,y+20);
+                    g.DrawLine(p,x+14,y+5,x+23,y+5);g.DrawLine(p,x+14,y+20,x+23,y+20);
+                }else{
+                    DrawUtil.Border(g,p,new RectangleF(x,y,28,19),3);g.DrawLine(p,x+14,y+19,x+14,y+25);g.DrawLine(p,x+8,y+25,x+20,y+25);
+                }
+            }
+            using(var b=new SolidBrush(Enabled?DrawUtil.Ink:DrawUtil.Muted))
+            using(var title=new Font("Segoe UI",12,FontStyle.Bold)){DrawUtil.CenterText(g,Title,title,b,new RectangleF(3,39,Width-6,26),true);}
+            using(var b=new SolidBrush(DrawUtil.Muted))
+            using(var sub=new Font("Segoe UI",9)){DrawUtil.CenterText(g,Subtitle,sub,b,new RectangleF(3,68,Width-6,22),true);}
+            if(Checked){
+                using(var b=new SolidBrush(DrawUtil.Green))g.FillEllipse(b,Width-25,10,13,13);
+                using(var p=new Pen(Color.White,1.6f)){g.DrawLines(p,new[]{new PointF(Width-22,16),new PointF(Width-19,19),new PointF(Width-15,13)});}
+            }
+            if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-10,Height-10));
+        }
+    }
+    public class ProgressTrack:Control {
+        private int maximum=100,value;
+        public int Maximum{get{return maximum;}set{maximum=Math.Max(1,value);Invalidate();}}
+        public int Value{get{return value;}set{this.value=Math.Max(0,Math.Min(maximum,value));Invalidate();}}
+        public ProgressTrack(){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);}
+        protected override void OnPaint(PaintEventArgs e){
+            var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent.BackColor);
+            using(var b=new SolidBrush(Color.FromArgb(227,234,237)))DrawUtil.Fill(g,b,new RectangleF(0,0,Width,Height),Height/2f);
+            if(value>0)using(var b=new SolidBrush(DrawUtil.Green))DrawUtil.Fill(g,b,new RectangleF(0,0,(float)Width*value/maximum,Height),Height/2f);
+        }
+    }
+    public class RoundButton:Button {
+        private bool hover;
+        public RoundButton(){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);Cursor=Cursors.Hand;FlatStyle=FlatStyle.Flat;}
+        protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;Invalidate();}
+        protected override void OnEnabledChanged(EventArgs e){base.OnEnabledChanged(e);Invalidate();}
+        protected override void OnPaint(PaintEventArgs e){
+            var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent.BackColor);
+            Color bg=!Enabled?Color.FromArgb(168,181,184):hover?ControlPaint.Dark(BackColor,.07f):BackColor;
+            using(var b=new SolidBrush(bg))DrawUtil.Fill(g,b,new RectangleF(0,0,Width,Height),9);
+            using(var b=new SolidBrush(ForeColor))DrawUtil.CenterText(g,Text,Font,b,new RectangleF(0,0,Width,Height),true);
+            if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-10,Height-10));
+        }
+    }
+    public class RoundPanel:Panel{
+        public int Radius{get;set;}
+        public RoundPanel(){Radius=10;SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);}
+        protected override void OnResize(EventArgs e){base.OnResize(e);if(Width>0&&Height>0){using(var p=DrawUtil.Round(new RectangleF(0,0,Width,Height),Radius))Region=new Region(p);}}
+    }
+    public class RefreshIcon:Control{
+        public RefreshIcon(){SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);}
+        protected override void OnPaint(PaintEventArgs e){
+            var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent.BackColor);
+            using(var b=new SolidBrush(Color.FromArgb(227,247,236)))DrawUtil.Fill(g,b,new RectangleF(0,0,Width,Height),12);
+            using(var p=new Pen(DrawUtil.Green,2.6f)){p.StartCap=LineCap.Round;p.EndCap=LineCap.Round;g.DrawArc(p,12,12,Width-24,Height-24,35,285);g.DrawLines(p,new[]{new PointF(Width-13,13),new PointF(Width-13,23),new PointF(Width-23,23)});}
+        }
+    }
+}
+'@
+}
+
 $blue=[Drawing.Color]::FromArgb(15,34,51)
 $green=[Drawing.Color]::FromArgb(16,132,100)
 $ink=[Drawing.Color]::FromArgb(33,47,62)
 $muted=[Drawing.Color]::FromArgb(103,116,129)
-$canvas=[Drawing.Color]::FromArgb(244,247,249)
+$canvas=[Drawing.Color]::FromArgb(247,249,250)
 $white=[Drawing.Color]::White
 $font=New-Object Drawing.Font('Segoe UI',10)
 function New-Label($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[int]$size=10,[bool]$bold=$false) {
@@ -18,11 +124,10 @@ function New-Label($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[int]$s
     $style=if($bold){[Drawing.FontStyle]::Bold}else{[Drawing.FontStyle]::Regular}
     $l.Font=New-Object Drawing.Font('Segoe UI',$size,$style)
     $l.ForeColor=$ink;$l.TextAlign=[Drawing.ContentAlignment]::MiddleRight
-    if($text -match '[\u0600-\u06FF]'){$l.RightToLeft='Yes'}
     $parent.Controls.Add($l);return $l
 }
 function New-Button($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[Drawing.Color]$color=$green) {
-    $b=New-Object Windows.Forms.Button
+    $b=New-Object MorabaaUi.RoundButton
     $b.SetBounds($x,$y,$w,$h);$b.Text=$text;$b.Font=$font
     $b.FlatStyle='Flat';$b.FlatAppearance.BorderSize=0;$b.BackColor=$color;$b.ForeColor=$white
     $parent.Controls.Add($b);return $b
@@ -55,31 +160,39 @@ if(-not $SmokeTest){
 }
 $form=New-Object Windows.Forms.Form
 $form.Text='Morabaa 7 Updater | أداة تحديث المربع'
-$form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(850,645)
+$form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(720,625)
 $form.FormBorderStyle='FixedSingle';$form.MaximizeBox=$false;$form.BackColor=$canvas;$form.Font=$font
 $form.AutoScaleMode='None'
-$header=New-Object Windows.Forms.Panel;$header.SetBounds(0,0,850,83);$header.BackColor=$blue;$form.Controls.Add($header)
-$h=New-Label $header 'Morabaa 7 Updater' 24 12 802 31 21 $true;$h.ForeColor=$white
-$sub=New-Label $header 'أداة تحديث المربع | تحديث آمن للرئيسية والفرعيات' 24 49 802 24 11;$sub.ForeColor=[Drawing.Color]::FromArgb(195,216,224)
-$modeLabel=New-Label $form 'نوع الحاسبة' 24 93 802 24 11 $true
-$mainRadio=New-Object Windows.Forms.RadioButton;$mainRadio.SetBounds(440,120,386,48);$mainRadio.Text='رئيسية — بكب قاعدة البيانات وتحديث';$mainRadio.RightToLeft='Yes';$mainRadio.Font=$font;$mainRadio.BackColor=$white;$mainRadio.Checked=$true;$form.Controls.Add($mainRadio)
-$branchRadio=New-Object Windows.Forms.RadioButton;$branchRadio.SetBounds(24,120,386,48);$branchRadio.Text='فرعية — تحديث الملفات فقط';$branchRadio.RightToLeft='Yes';$branchRadio.Font=$font;$branchRadio.BackColor=$white;$form.Controls.Add($branchRadio)
-$pathLabel=New-Label $form 'مسار البرنامج (اختياري؛ يكتشفه السكربت تلقائياً)' 24 176 802 24 10 $true
-$pathBox=New-Object Windows.Forms.TextBox;$pathBox.SetBounds(126,204,700,29);$pathBox.Font=$font;$form.Controls.Add($pathBox)
-$browse=New-Button $form 'اختيار المسار' 24 203 93 31 $muted
+$header=New-Object Windows.Forms.Panel;$header.SetBounds(0,0,720,83);$header.BackColor=$white;$form.Controls.Add($header)
+$mark=New-Object MorabaaUi.RefreshIcon;$mark.SetBounds(24,18,48,48);$header.Controls.Add($mark)
+$h=New-Label $header 'Morabaa 7 Updater' 86 15 610 30 20 $true;$h.TextAlign='MiddleLeft'
+$sub=New-Label $header 'أداة تحديث برنامج المربع' 86 46 610 23 10;$sub.ForeColor=$muted;$sub.TextAlign='MiddleLeft'
+$modeLabel=New-Label $form 'نوع الحاسبة' 24 91 672 24 11 $true
+$mainRadio=New-Object MorabaaUi.ModeCard;$mainRadio.SetBounds(24,119,328,100);$mainRadio.Title='رئيسية';$mainRadio.Subtitle='بكب وتحديث';$mainRadio.Server=$true;$mainRadio.AccessibleName='رئيسية';$form.Controls.Add($mainRadio);$mainRadio.Checked=$true
+$branchRadio=New-Object MorabaaUi.ModeCard;$branchRadio.SetBounds(368,119,328,100);$branchRadio.Title='فرعية';$branchRadio.Subtitle='تحديث الملفات';$branchRadio.Server=$false;$branchRadio.AccessibleName='فرعية';$form.Controls.Add($branchRadio)
+$pathLabel=New-Label $form 'مسار البرنامج (يكتشف تلقائياً إذا تركته فارغاً)' 24 227 672 23 10 $true
+$pathPanel=New-Object MorabaaUi.RoundPanel;$pathPanel.SetBounds(140,254,556,36);$pathPanel.BackColor=$white;$form.Controls.Add($pathPanel)
+$pathBox=New-Object Windows.Forms.TextBox;$pathBox.SetBounds(10,8,536,27);$pathBox.Font=$font;$pathBox.BorderStyle='None';$pathBox.BackColor=$white;$pathPanel.Controls.Add($pathBox)
+$browse=New-Button $form 'اختيار المسار' 24 254 107 36 $muted
 $browse.Add_Click({$dlg=New-Object Windows.Forms.FolderBrowserDialog;try{if($dlg.ShowDialog() -eq 'OK'){$pathBox.Text=$dlg.SelectedPath}}finally{$dlg.Dispose()}})
-$tagLabel=New-Label $form 'الإصدار (اتركه فارغاً للأحدث)' 440 244 386 24 10 $true
-$tagBox=New-Object Windows.Forms.TextBox;$tagBox.SetBounds(440,272,386,28);$tagBox.Font=$font;$form.Controls.Add($tagBox)
-$notice=New-Label $form 'قبل التحديث: احفظ العمل وأغلق البرنامج في الفرعيات.' 24 244 386 56 10;$notice.ForeColor=$muted
-$phaseLabel=New-Label $form 'جاهز للتحديث' 24 309 802 24 11 $true
-$phaseBar=New-Object Windows.Forms.ProgressBar;$phaseBar.SetBounds(24,338,802,12);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
-$downloadLabel=New-Label $form 'التحميل: —' 24 357 802 24 10
-$downloadBar=New-Object Windows.Forms.ProgressBar;$downloadBar.SetBounds(24,384,802,14);$downloadBar.Maximum=100;$form.Controls.Add($downloadBar)
-$log=New-Object Windows.Forms.RichTextBox;$log.SetBounds(24,411,802,159);$log.BackColor=$blue;$log.ForeColor=$white
+$tagLabel=New-Label $form 'الإصدار (فارغ = الأحدث)' 368 301 328 23 10 $true
+$tagPanel=New-Object MorabaaUi.RoundPanel;$tagPanel.SetBounds(368,328,328,35);$tagPanel.BackColor=$white;$form.Controls.Add($tagPanel)
+$tagBox=New-Object Windows.Forms.TextBox;$tagBox.SetBounds(10,7,307,26);$tagBox.Font=$font;$tagBox.BorderStyle='None';$tagBox.BackColor=$white;$tagPanel.Controls.Add($tagBox)
+$notice=New-Label $form 'احفظ العمل وأغلق البرنامج في الفرعيات قبل التحديث.' 24 301 328 62 10;$notice.ForeColor=$muted
+$phaseLabel=New-Label $form 'جاهز للتحديث' 24 373 672 25 11 $true
+$phaseBar=New-Object MorabaaUi.ProgressTrack;$phaseBar.SetBounds(24,402,672,9);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
+$downloadLabel=New-Label $form 'التحميل: —' 454 417 242 24 10;$downloadLabel.ForeColor=$muted
+$speedLabel=New-Label $form 'السرعة: —' 231 417 211 24 10;$speedLabel.ForeColor=$muted
+$etaLabel=New-Label $form 'المتبقي: —' 24 417 195 24 10;$etaLabel.ForeColor=$muted
+$downloadBar=New-Object MorabaaUi.ProgressTrack;$downloadBar.SetBounds(24,445,672,9);$downloadBar.Maximum=100;$form.Controls.Add($downloadBar)
+$logPanel=New-Object MorabaaUi.RoundPanel;$logPanel.SetBounds(24,468,672,91);$logPanel.Radius=12;$logPanel.BackColor=$blue;$form.Controls.Add($logPanel)
+$log=New-Object Windows.Forms.RichTextBox;$log.SetBounds(12,9,648,73);$log.BackColor=$blue;$log.ForeColor=$white
 $log.Font=New-Object Drawing.Font('Consolas',10);$log.ReadOnly=$true;$log.BorderStyle='None';$log.DetectUrls=$false;$log.WordWrap=$true
-$form.Controls.Add($log)
-$start=New-Button $form 'بدء التحديث' 440 585 386 43
-$close=New-Button $form 'إغلاق' 24 585 386 43 $muted
+$log.Text='Ready to update.'
+$logPanel.Controls.Add($log)
+$start=New-Button $form 'بدء التحديث' 144 573 552 42
+$start.Font=New-Object Drawing.Font('Segoe UI',11,[Drawing.FontStyle]::Bold)
+$close=New-Button $form 'إغلاق' 24 573 108 42 $muted
 $state=@{Running=$false;PS=$null;Job=$null;Context=$null;InfoIndex=0;WarnIndex=0;ErrorIndex=0}
 $timer=New-Object Windows.Forms.Timer;$timer.Interval=180
 $phaseNames=@{
@@ -108,7 +221,7 @@ function Show-EngineMessage([string]$message,[Drawing.Color]$color=$white) {
         }
         if($line -match '^(?:\s*)(\d{1,3})\s+\S+\s+\d{1,3}\s+\S+\s+\d{1,3}\s+\S+\s+(\S+)\s+\S+\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)'){
             $percent=[Math]::Min(100,[int]$Matches[1]);$downloadBar.Value=$percent
-            $downloadLabel.Text="التحميل: $percent% | السرعة: $($Matches[2])/s | المتبقي: $($Matches[5])"
+            $downloadLabel.Text="التحميل: $percent%";$speedLabel.Text="السرعة: $($Matches[2])B/s";$etaLabel.Text="المتبقي: $($Matches[5])"
             continue
         }
         if($line -match '(\d+(?:\.\d+)?)%'){
@@ -116,9 +229,9 @@ function Show-EngineMessage([string]$message,[Drawing.Color]$color=$white) {
             $downloadBar.Value=[int][Math]::Min(100,[Math]::Max(0,$n));$downloadLabel.Text="التحميل: $($downloadBar.Value)%"
             if($line -match '#'){continue}
         }
-        if($line -match 'Verified (LAN update|GitHub download|cached download)'){$downloadBar.Value=100;$downloadLabel.Text='التحميل: 100% — تم التحقق'}
+        if($line -match 'Verified (LAN update|GitHub download|cached download)'){$downloadBar.Value=100;$downloadLabel.Text='التحميل: 100% — تم التحقق';$etaLabel.Text='المتبقي: 0'}
         if($line -match 'Automatically detected: (.+)$'){$pathBox.Text=$Matches[1]}
-        if($line -match 'Falling back to GitHub'){$downloadBar.Value=0;$downloadLabel.Text='جاري التحميل من GitHub'}
+        if($line -match 'Falling back to GitHub'){$downloadBar.Value=0;$downloadLabel.Text='التحميل من GitHub';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'}
         $c=$color
         if($line -match 'UPDATE FAILED|ROLLBACK INCOMPLETE'){$c=[Drawing.Color]::LightCoral}
         elseif($line -match 'verified|successfully|Rollback complete'){$c=[Drawing.Color]::PaleGreen}
@@ -173,7 +286,7 @@ $start.Add_Click({
     if($state.Running){return}
     $answer=[Windows.Forms.MessageBox]::Show('هل تم حفظ العمل وإغلاق البرنامج في كل الفرعيات المرتبطة؟','تأكيد بدء التحديث','YesNo','Question')
     if($answer -ne 'Yes'){return}
-    $log.Clear();$phaseBar.Value=0;$downloadBar.Value=0;$downloadLabel.Text='التحميل: —'
+    $log.Clear();$phaseBar.Value=0;$downloadBar.Value=0;$downloadLabel.Text='التحميل: —';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($mainRadio.Checked){''}else{'0'}
     $presets['Release tag (e.g. 684.5; Enter for latest)']=$tagBox.Text.Trim()
@@ -192,7 +305,11 @@ $form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Ca
 $form.Add_FormClosed({$timer.Stop();$timer.Dispose()})
 if($SmokeTest){
     $form.CreateControl()
-    if($form.Controls.Count -lt 15 -or -not $mainRadio.Checked){throw 'Form construction failed'}
+    if($form.Controls.Count -lt 10 -or -not $mainRadio.Checked){throw 'Form construction failed'}
+    $branchRadio.Checked=$true
+    if($mainRadio.Checked -or -not $branchRadio.Checked){throw 'Branch selection failed'}
+    $mainRadio.Checked=$true
+    if(-not $mainRadio.Checked -or $branchRadio.Checked){throw 'Main selection failed'}
     Show-EngineMessage 'STEP: Download and verify update'
     Show-EngineMessage ' 75 183.8M 75 137.8M 0 0 8.5M 0 00:21 00:15 00:06 8.4M'
     if($phaseBar.Value -ne 23 -or $downloadBar.Value -ne 75){throw 'Progress rendering test failed'}
