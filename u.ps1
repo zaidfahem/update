@@ -2,8 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $path = Join-Path $env:TEMP ('MorabaaUpdater_' + [Guid]::NewGuid().ToString('N') + '.ps1')
 try {
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/e6ffa404e6fb02df767b9bf9cfa8a8f6dceeabaf/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne '1B8E25B87C5B0C558D3D457F3AE74F4DECA1585AEF9253D0559BE6F887245BD6') { throw 'Updater SHA256 verification failed. No update was started.' }
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/5d3ac4685014904547265517d65b9508781a92f9/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne 'CF2CA263351F028909E71129EE15E2FD89385D84ACA8C715F9C1A90FC0864EF7') { throw 'Updater SHA256 verification failed. No update was started.' }
     Unblock-File -LiteralPath $path
     & $path
 } finally {
