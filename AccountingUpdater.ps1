@@ -82,16 +82,25 @@ function Get-UpdateFileProtection([string]$Path) {
     return ([int]$item.Attributes -band 7)
 }
 function Set-UpdateFileProtection([string]$Path, [int]$Flags) {
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe file: $Path" }
-    $current = [int]$item.Attributes
-    if (($current -band 7) -eq ($Flags -band 7)) { return }
-    $next = ($current -band (-bnot 7)) -bor ($Flags -band 7)
-    # Normal is only valid when no other flags are set.
-    if ($next -ne 128) { $next = $next -band (-bnot 128) }
-    if ($next -eq 0) { $next = 128 }
-    $item.Attributes = [IO.FileAttributes]$next
-    if ((Get-UpdateFileProtection $Path) -ne ($Flags -band 7)) { throw "Unable to set file attributes: $Path" }
+    $desired = $Flags -band 7
+    if ((Get-UpdateFileProtection $Path) -eq $desired) { return }
+    # attrib.exe changes only the named flags; it does not cast all NTFS
+    # attribute bits to the .NET FileAttributes enum (older PowerShell
+    # versions reject newer Windows/cloud-file attribute values).
+    $attribExe = Join-Path $env:windir 'System32\attrib.exe'
+    & $attribExe -R -S -H $Path | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Get-UpdateFileProtection $Path) -ne 0) {
+        throw "Unable to clear file attributes: $Path"
+    }
+    if ($desired -ne 0) {
+        $options = @()
+        if ($desired -band 1) { $options += '+R' }
+        if ($desired -band 2) { $options += '+H' }
+        if ($desired -band 4) { $options += '+S' }
+        & $attribExe @options $Path | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Unable to restore file attributes: $Path" }
+    }
+    if ((Get-UpdateFileProtection $Path) -ne $desired) { throw "Unable to set file attributes: $Path" }
 }
 function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Work, [string]$ConfigPath, [string[]]$TargetExes) {
     Assert-PlainTree $Root
