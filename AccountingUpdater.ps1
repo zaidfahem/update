@@ -2,12 +2,72 @@
 # Run from a folder OUTSIDE the installed application. Do not put the ZIP there.
 # No database migration or automatic database restore is performed.
 [CmdletBinding()]
-param()
+param([hashtable]$UiContext)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Optional graphical front end uses the same engine. Console prompts stay available.
+function Read-UpdaterInput([string]$Message, [switch]$AsSecureString) {
+    if (-not $UiContext) {
+        if ($AsSecureString) { return (Read-Host $Message -AsSecureString) }
+        return (Read-Host $Message)
+    }
+    if ($Message -eq 'Press Enter to exit') { return '' }
+    if ($UiContext.Presets.ContainsKey($Message)) {
+        $answer = $UiContext.Presets[$Message]
+        $UiContext.Presets.Remove($Message)
+        return $answer
+    }
+    $request = [hashtable]::Synchronized(@{ Message=$Message; Secure=[bool]$AsSecureString; Value=$null; Signal=(New-Object System.Threading.ManualResetEventSlim($false)) })
+    $UiContext.Requests.Enqueue($request)
+    try { $request.Signal.Wait(); return $request.Value } finally { $request.Signal.Dispose() }
+}
+function Invoke-UpdaterCurl([string]$Executable, [string[]]$Arguments) {
+    if (-not $UiContext) {
+        & $Executable @Arguments
+        return $LASTEXITCODE
+    }
+    # Windows PowerShell 5.1 treats redirected native stderr as ErrorRecords.
+    # Capture curl progress without turning every progress line into a fatal error.
+    $ErrorActionPreference = 'Continue'
+    & $Executable @Arguments 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+    return $LASTEXITCODE
+}
+function Get-LocalSqlPasswordPath([string]$Server) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $id = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Server.Trim().ToLowerInvariant())))).Replace('-','') } finally { $sha.Dispose() }
+    Join-Path (Join-Path $env:LOCALAPPDATA 'MorabaaUpdaterCredentials') ($id + '.dpapi')
+}
+function Get-LocalSqlPassword([string]$Server) {
+    try {
+        $path = Get-LocalSqlPasswordPath $Server
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe credential file.' }
+            return ((Get-Content -LiteralPath $path -Raw).Trim() | ConvertTo-SecureString -ErrorAction Stop)
+        }
+    } catch { Write-Warning 'Stored SQL credential unavailable. Enter it again.' }
+    return $null
+}
+function Save-LocalSqlPassword([string]$Server, [Security.SecureString]$Password) {
+    try {
+        $path = Get-LocalSqlPasswordPath $Server
+        $folder = Split-Path -Parent $path
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $item = Get-Item -LiteralPath $folder -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe credential folder.' }
+        if (Test-Path -LiteralPath $path) {
+            $file = Get-Item -LiteralPath $path -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe credential file.' }
+        }
+        # DPAPI, tied to this Windows user and computer; never log the value.
+        $Password | ConvertFrom-SecureString | Set-Content -LiteralPath $path -Encoding ASCII -ErrorAction Stop
+        Write-Host 'SQL credential saved encrypted for this Windows user.' -ForegroundColor Cyan
+    } catch { Write-Warning 'Unable to save the local encrypted SQL credential. Backup will continue.' }
+}
+$script:SkipCachedSqlPassword = $false
 function Ask([string]$Message) {
-    $value = (Read-Host $Message).Trim()
+    $value = (Read-UpdaterInput $Message).Trim()
     if ([string]::IsNullOrWhiteSpace($value)) { throw "A value is required: $Message" }
     return $value
 }
@@ -56,12 +116,15 @@ function Get-TargetProcesses([string]$Root, [string[]]$TargetExeNames) {
 
 function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optional) {
     while ($true) {
-        try { return & $Action }
+        try {
+            Write-Host "STEP: $Name" -ForegroundColor Cyan
+            return & $Action
+        }
         catch {
             if ($_.Exception.Data.Contains('RollbackIncomplete')) { throw }
             Write-Warning "$Name failed: $($_.Exception.Message)"
             $prompt = if ($Optional) { 'Enter = retry this step, 0 = skip this step' } else { 'Enter = retry this step, 0 = cancel update' }
-            do { $choice = (Read-Host $prompt).Trim() } while ($choice -ne '' -and $choice -ne '0')
+            do { $choice = (Read-UpdaterInput $prompt).Trim() } while ($choice -ne '' -and $choice -ne '0')
             if ($choice -eq '0') {
                 if ($Optional) { Write-Warning "$Name skipped by operator."; return }
                 throw
@@ -234,6 +297,16 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
 }
 
 function Find-MorabaaExe([string]$ExeName) {
+    if ($UiContext -and $UiContext.ManualPath) {
+        $typedPath = ([string]$UiContext.InstallPath).Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($typedPath)) { $typedPath = (Ask 'Paste the full path to Morabaa 7.exe or its installation folder').Trim('"') }
+        $UiContext.InstallPath = ''
+        if (-not [IO.Path]::IsPathRooted($typedPath)) { throw 'Enter an absolute path.' }
+        $item = Get-Item -LiteralPath $typedPath -Force
+        if ($item.PSIsContainer) { $item = Get-Item -LiteralPath (Join-Path $item.FullName $ExeName) -Force }
+        if ($item.PSIsContainer -or $item.Name -ine $ExeName) { throw "The selected path must contain $ExeName." }
+        return $item.FullName
+    }
     $processName = [IO.Path]::GetFileNameWithoutExtension($ExeName)
     $paths = @()
     foreach ($proc in Get-Process -Name $processName -ErrorAction SilentlyContinue) {
@@ -337,8 +410,8 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
         Write-Host 'Downloading from LAN (progress, speed and remaining time):' -ForegroundColor Cyan
         $options = @('--noproxy','*','--fail','--show-error','--connect-timeout',$connectTimeout,'--max-time','600','--speed-time','10','--speed-limit','1024')
         if ($serverName -ne $ip) { $options += @('--resolve',"$($serverName):8765:$ip") }
-        & $curl.Source @options -o $partial $uri
-        if ($LASTEXITCODE -ne 0) { throw "LAN transfer failed (curl $LASTEXITCODE)." }
+        $exitCode = Invoke-UpdaterCurl $curl.Source ($options + @('-o',$partial,$uri))
+        if ($exitCode -ne 0) { throw "LAN transfer failed (curl $exitCode)." }
         Write-Host 'LAN download finished. Verifying SHA256 and file size...' -ForegroundColor Cyan
         if ((Get-Item -LiteralPath $partial).Length -ne $ExpectedSize -or
             (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'LAN package did not match GitHub SHA256 and size.' }
@@ -495,7 +568,7 @@ try {
 
 function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
     $repo = 'zaidfahem/update'
-    $tag = (Read-Host 'Release tag (e.g. 684.5; Enter for latest)').Trim()
+    $tag = (Read-UpdaterInput 'Release tag (e.g. 684.5; Enter for latest)').Trim()
     $assetName = 'Morabaa7.zip'
     $api = "https://api.github.com/repos/$repo/releases"
     $lookup = if ($tag) { "$api/tags/$([Uri]::EscapeDataString($tag))" } else { "$api/latest" }
@@ -556,8 +629,7 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot)
     $attempt = 0
     while ($true) {
         $attempt++
-        & $curl.Source -L -C - --progress-bar --fail --max-time 0 --connect-timeout 30 --speed-time 30 --speed-limit 1024 -o $zipPath $downloadUrl
-        $exitCode = $LASTEXITCODE
+        $exitCode = Invoke-UpdaterCurl $curl.Source @('-L','-C','-','--progress-bar','--fail','--max-time','0','--connect-timeout','30','--speed-time','30','--speed-limit','1024','-o',$zipPath,$downloadUrl)
 
         if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
             $currentSize = (Get-Item -LiteralPath $zipPath).Length
@@ -584,7 +656,14 @@ function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
     $database = 'MorabaaDB'
     $login = 'sa'
     Write-Host "SQL Server: $server | DB: $database | Login: $login"
-    $password = Read-Host 'SQL password (not saved)' -AsSecureString
+    $password = $null
+    $fromCache = $false
+    if (-not $script:SkipCachedSqlPassword) {
+        $password = Get-LocalSqlPassword $server
+        $fromCache = ($null -ne $password)
+    }
+    if ($fromCache) { Write-Host 'Using saved encrypted SQL credential.' -ForegroundColor Cyan }
+    else { $password = Read-UpdaterInput 'SQL password (saved encrypted locally after successful login)' -AsSecureString }
     if ($password.Length -eq 0) { throw 'Password is required.' }
     $password.MakeReadOnly()
     $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
@@ -598,7 +677,12 @@ function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
     $credential = New-Object System.Data.SqlClient.SqlCredential($login, $password)
     $conn = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString, $credential)
     try {
-        $conn.Open()
+        try { $conn.Open() } catch {
+            $script:SkipCachedSqlPassword = $true
+            throw
+        }
+        if (-not $fromCache) { Save-LocalSqlPassword $server $password }
+        $script:SkipCachedSqlPassword = $false
         $cmd = $conn.CreateCommand()
         try {
             $cmd.CommandTimeout = 0
@@ -690,7 +774,10 @@ $backup = $null
 $zip = $null
 $success = $false
 try {
-    Write-Host 'MORABAA 7 UPDATER - FAST MODE / RETRY + ROLLBACK + LAN' -ForegroundColor Cyan
+    Write-Host '=======================================================' -ForegroundColor DarkCyan
+    Write-Host '                 MORABAA 7 UPDATER                     ' -ForegroundColor Cyan
+    Write-Host '       BACKUP | UPDATE | ROLLBACK | LOCAL NETWORK       ' -ForegroundColor Green
+    Write-Host '=======================================================' -ForegroundColor DarkCyan
     $exeName = 'Morabaa 7.exe'
     $installation = Invoke-UpdateStep 'Find installation' {
         $candidateExe = Find-MorabaaExe $exeName
@@ -712,7 +799,7 @@ try {
     $configPath = Join-Path $root 'ServerName.txt'
 
     $mode = Invoke-UpdateStep 'Choose PC type' {
-    $modeInput = (Read-Host 'PC Type: Press Enter for MAIN, or type 0 for BRANCH').Trim()
+    $modeInput = (Read-UpdaterInput 'PC Type: Press Enter for MAIN, or type 0 for BRANCH').Trim()
     if ([string]::IsNullOrWhiteSpace($modeInput)) {
         $selectedMode = 'MAIN'
         Write-Host 'Selected: MAIN (SQL backup + ZIP old folder + update files)' -ForegroundColor Green
@@ -840,6 +927,7 @@ try {
 } finally {
     if (-not $success -and $work) { Write-Host "Temporary workspace retained for troubleshooting: $work" }
     if (-not $success -and $zip) { Write-Host "Downloaded ZIP retained for retry: $zip" }
-    $null = Read-Host 'Press Enter to exit'
+    if ($UiContext) { $UiContext.Result = $success }
+    else { $null = Read-UpdaterInput 'Press Enter to exit' }
 }
-if (-not $success) { exit 1 }
+if (-not $success -and -not $UiContext) { exit 1 }
