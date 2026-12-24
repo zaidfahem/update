@@ -317,8 +317,7 @@ $tagBox.Add_DrawItem({
 $latestLabel='أحدث إصدار'
 [void]$tagBox.Items.Add($latestLabel);$tagBox.SelectedIndex=0
 $releaseStatus=New-Label $form 'جاري تحميل قائمة الإصدارات' 24 301 328 23 9;$releaseStatus.ForeColor=$muted
-$refreshReleases=New-Button $form 'تحديث القائمة' 24 328 155 35 $secondary
-$vaultButton=New-Button $form 'ربط السيرفر' 189 328 159 35 $secondary
+$refreshReleases=New-Button $form 'تحديث القائمة' 24 328 324 35 $secondary
 $phaseLabel=New-Label $form 'جاهز للتحديث' 24 373 672 25 11 $true
 $phaseBar=New-Object MorabaaUiDarkV3.ProgressTrack;$phaseBar.SetBounds(24,402,672,9);$phaseBar.Maximum=100;$form.Controls.Add($phaseBar)
 $downloadLabel=New-Label $form 'التحميل: —' 454 417 242 24 10;$downloadLabel.ForeColor=$muted
@@ -377,27 +376,6 @@ $releaseTimer.Add_Tick({
     }
 })
 $refreshReleases.Add_Click({Start-ReleaseRefresh})
-$vaultButton.Add_Click({
-    if($state.Running -or $releaseState.Running){return}
-    $id=New-InputDialog 'Cloudflare Access' 'أدخل Client ID الخاص بالجهاز المخول (مرة واحدة)' $false
-    if([string]::IsNullOrWhiteSpace($id)){return}
-    $secure=New-InputDialog 'Cloudflare Access' 'أدخل Client Secret الخاص بالجهاز المخول' $true
-    if($null -eq $secure){return}
-    try{
-        $tokens=$null;$errors=$null
-        $ast=[Management.Automation.Language.Parser]::ParseFile($EnginePath,[ref]$tokens,[ref]$errors)
-        if($errors.Count){throw 'Engine parse failed.'}
-        $names=@('Get-VaultCredentialPath','Invoke-MorabaaVault','Save-VaultCredentials')
-        $funcs=@($ast.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in $names},$false))
-        if($funcs.Count -ne $names.Count){throw 'Credential functions missing.'}
-        $form.Cursor=[Windows.Forms.Cursors]::WaitCursor
-        foreach($fn in $funcs){. ([scriptblock]::Create($fn.Extent.Text))}
-        Save-VaultCredentials $id.Trim() $secure
-        [void][Windows.Forms.MessageBox]::Show($form,'تم ربط هذا المستخدم بالسيرفر وحفظ صلاحية الوصول مشفرة.','تم الربط','OK','Information')
-    }catch{
-        [void][Windows.Forms.MessageBox]::Show($form,'تعذر الربط. تحقق من Client ID و Client Secret وصلاحية الوصول إلى السيرفر.','فشل الربط','OK','Warning')
-    }finally{$secure.Dispose();$form.Cursor=[Windows.Forms.Cursors]::Default}
-})
 if(-not $SmokeTest){$form.Add_Shown({Start-ReleaseRefresh})}
 $timer=New-Object Windows.Forms.Timer;$timer.Interval=180
 $phaseNames=@{
@@ -483,7 +461,7 @@ $timer.Add_Tick({
             elseif($state.Context.VersionBlocked){$phaseLabel.Text='تم منع التحديث لحماية إصدار البرنامج'}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false
-            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true;$vaultButton.Enabled=$true
+            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
             if($ok){
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
                 $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
@@ -509,7 +487,7 @@ $start.Add_Click({
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
         $state.Job=$ps.BeginInvoke();$state.Running=$true
-        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false;$vaultButton.Enabled=$false
+        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
     }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
