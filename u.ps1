@@ -10,8 +10,8 @@ try {
     Unblock-File -LiteralPath $path
     if ($Gui) {
         $guiPath = Join-Path $env:TEMP ('MorabaaGui_' + [Guid]::NewGuid().ToString('N') + '.ps1')
-        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/86f1e6740c1fe140dd976d52562071402a62ad51/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne '33F612AC4953893C18695C655196A1A064B5920EE683ADD8D3DF44020762B86A') { throw 'GUI SHA256 verification failed. No update was started.' }
+        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/819b75f1e7f2b3f9aef1ebebd80102358bbb08f0/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
+        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne 'CBE67AC626B6AC007D9A72D0249BB024F3D4A21D4E31D2F6DB1FBED03515DACE') { throw 'GUI SHA256 verification failed. No update was started.' }
         Unblock-File -LiteralPath $guiPath
         & $guiPath -EnginePath $path
     } else {
