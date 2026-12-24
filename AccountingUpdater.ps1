@@ -312,7 +312,12 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
     try {
         $serverName = Get-LanServerName (Get-MorabaaServer $InstallRoot)
         if (-not $serverName) { Write-Host 'No LAN hostname in ServerName.txt. Using GitHub.'; return $false }
-        $address = @([System.Net.Dns]::GetHostAddresses($serverName) | Where-Object { Test-PrivateIPv4 $_ } | Select-Object -First 1)
+        # Bound DNS and the TCP connection to a single ten-second budget.
+        Write-Host "Resolving configured server: $serverName (up to 10 seconds to connect)" -ForegroundColor Cyan
+        $connectTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $dnsTask = [System.Net.Dns]::GetHostAddressesAsync($serverName)
+        if (-not $dnsTask.Wait(10000)) { throw 'LAN DNS lookup timed out (10 seconds).' }
+        $address = @($dnsTask.GetAwaiter().GetResult() | Where-Object { Test-PrivateIPv4 $_ } | Select-Object -First 1)
         if ($address.Count -eq 0) { throw 'Configured server did not resolve to a private IPv4 address.' }
         $ip = $address[0].ToString()
         $fileName = [IO.Path]::GetFileName($ZipPath)
@@ -324,10 +329,17 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
         Write-Host "Checking ONLY the configured server: $serverName ($ip)" -ForegroundColor Cyan
         $curl = Get-Command 'curl.exe' -ErrorAction Stop
         # Pin the DNS result, bypass proxies, and never follow redirects.
-        $options = @('--noproxy','*','--fail','--silent','--show-error','--connect-timeout','3','--max-time','600','--speed-time','20','--speed-limit','1024')
+        $remaining = 10.0 - $connectTimer.Elapsed.TotalSeconds
+        if ($remaining -le 0) { throw 'LAN connection deadline reached (10 seconds).' }
+        $connectTimeout = ([Math]::Max(0.001,$remaining)).ToString('0.000',[System.Globalization.CultureInfo]::InvariantCulture)
+        # The default curl progress meter shows percent, speed and estimated time left.
+        # Fall back when throughput stays below 1 KiB/s for ten seconds.
+        Write-Host 'Downloading from LAN (progress, speed and remaining time):' -ForegroundColor Cyan
+        $options = @('--noproxy','*','--fail','--show-error','--connect-timeout',$connectTimeout,'--max-time','600','--speed-time','10','--speed-limit','1024')
         if ($serverName -ne $ip) { $options += @('--resolve',"$($serverName):8765:$ip") }
         & $curl.Source @options -o $partial $uri
         if ($LASTEXITCODE -ne 0) { throw "LAN transfer failed (curl $LASTEXITCODE)." }
+        Write-Host 'LAN download finished. Verifying SHA256 and file size...' -ForegroundColor Cyan
         if ((Get-Item -LiteralPath $partial).Length -ne $ExpectedSize -or
             (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'LAN package did not match GitHub SHA256 and size.' }
         if (Test-Path -LiteralPath $ZipPath) {
