@@ -2,7 +2,7 @@
 # Run from a folder OUTSIDE the installed application. Do not put the ZIP there.
 # No database migration or automatic database restore is performed.
 [CmdletBinding()]
-param([hashtable]$UiContext)
+param([hashtable]$UiContext, [switch]$ArchiveOldFolder)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -896,6 +896,7 @@ function New-PreviousAppArchive([string]$Root,[string]$Work,[string]$AppVersion,
 }
 $previous = $null
 $archiveWarning = $false
+$wantArchive = if ($UiContext) { $UiContext.ContainsKey('ArchiveOldFolder') -and $UiContext.ArchiveOldFolder -eq $true } else { $ArchiveOldFolder.IsPresent }
 $root = $null
 $work = $null
 $backup = $null
@@ -930,7 +931,7 @@ try {
     $modeInput = (Read-UpdaterInput 'PC Type: Press Enter for MAIN, or type 0 for BRANCH').Trim()
     if ([string]::IsNullOrWhiteSpace($modeInput)) {
         $selectedMode = 'MAIN'
-        Write-Host 'Selected: MAIN (SQL backup + ZIP old folder + update files)' -ForegroundColor Green
+        Write-Host 'Selected: MAIN (SQL backup + update files)' -ForegroundColor Green
     } elseif ($modeInput -eq '0') {
         $selectedMode = 'BRANCH'
         Write-Host 'Selected: BRANCH (file rollback snapshot + update files)' -ForegroundColor Green
@@ -1014,14 +1015,18 @@ try {
         }
         $backup = Invoke-UpdateStep 'SQL backup (re-enter password on retry)' { New-VerifiedSqlBackup $root $appVersion }
 
-        Write-Host 'STEP: Archive previous application folder' -ForegroundColor Cyan
-        try {
-            $backupFolder = Join-Path ([IO.Path]::GetPathRoot($root)) 'Backup Before Update'
-            $previous = New-PreviousAppArchive $root $work $appVersion $backupFolder
-        } catch {
-            $archiveWarning=$true
-            if($UiContext){$UiContext.ArchiveWarning=$true}
-            Write-Warning "Optional old-folder ZIP failed: $($_.Exception.Message). Continuing; the verified SQL backup and mandatory file rollback snapshot are still required."
+        if ($wantArchive) {
+            Write-Host 'STEP: Archive previous application folder' -ForegroundColor Cyan
+            try {
+                $backupFolder = Join-Path ([IO.Path]::GetPathRoot($root)) 'Backup Before Update'
+                $previous = New-PreviousAppArchive $root $work $appVersion $backupFolder
+            } catch {
+                $archiveWarning=$true
+                if($UiContext){$UiContext.ArchiveWarning=$true}
+                Write-Warning "Optional old-folder ZIP failed: $($_.Exception.Message). Continuing; the verified SQL backup and mandatory file rollback snapshot are still required."
+            }
+        } else {
+            Write-Host 'Full folder ZIP is off. Keeping verified SQL backup and file rollback protection.' -ForegroundColor Cyan
         }
     } else {
         Write-Host 'BRANCH mode: Skipping SQL backup and full folder ZIP; keeping verified rollback copies of all affected files.' -ForegroundColor Cyan
