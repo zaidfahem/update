@@ -235,6 +235,667 @@ if(-not $SmokeTest){
         [void][Windows.Forms.MessageBox]::Show('رمز الدخول غير صحيح.','تنبيه','OK','Warning')
     }
 }
+function Initialize-LinkType {
+if(!('MorabaaLink.Session' -as [type])){
+Add-Type -ReferencedAssemblies System.IO.Compression.dll,System.dll,System.Core.dll -TypeDefinition @'
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Collections.Generic;
+using System.Threading;
+namespace MorabaaLink {
+ public sealed class Session : IDisposable {
+  public volatile string Status="Ready",Error="",Code="",Result="";
+  public volatile int Percent=0;
+  public volatile bool Finished=false;
+  volatile bool stop;
+  volatile TcpListener listener;
+  volatile TcpClient active;
+  const int Port=18767;
+  static string Hex(byte[] b){return BitConverter.ToString(b).Replace("-","");}
+  static string Digest(Stream s){using(var h=SHA256.Create())return Hex(h.ComputeHash(s));}
+  public static string Pin(X509Certificate cert){using(var h=SHA256.Create())return Hex(h.ComputeHash(cert.GetRawCertData())).Substring(0,32);}
+  public static bool SameNet(IPAddress a,IPAddress b,int prefix){
+   byte[] x=a.GetAddressBytes(),y=b.GetAddressBytes();
+   if(x.Length!=4||y.Length!=4||prefix<8||prefix>30)return false;
+   for(int i=0;i<prefix;i++)if(((x[i/8]^y[i/8])&(128>>(i%8)))!=0)return false;
+   return true;
+  }
+  public static bool Private(IPAddress ip){
+   byte[] b=ip.GetAddressBytes();
+   return b.Length==4 && (b[0]==10||b[0]==192&&b[1]==168||b[0]==172&&b[1]>=16&&b[1]<=31);
+  }
+  public static bool Omit(string path){
+   return Regex.IsMatch(path,@"(^|[\\/])(Agent4?|\.chrome-session|CacheStorage|Cache|Code Cache|GPUCache|Logs?|Temp|Backups?|Backup Before Update|\.git|\.vs|User Data|Local Storage|Session Storage|Cookies|Network|\.env[^\\/]*|desktop\.ini|thumbs\.db|cloudflare-access\.dpapi|credentials?(\..*)?)([\\/]|$)|(^|[\\/])Agent4?\.exe$|\.(bak|mdf|ndf|ldf|trn|bkp|db|sqlite3?|pfx|p12|pem|key|lic|license|dpapi|dmp|log|tmp|zip|rar|7z)$",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+  }
+  public static string SafePath(string root,string name){
+   string rel=name.Replace('/','\\');
+   if(String.IsNullOrEmpty(rel)||Path.IsPathRooted(rel)||Omit(rel))throw new IOException("Unsafe entry: "+name);
+   foreach(string part in rel.Split('\\')){
+    if(part.Length==0||part.EndsWith(".")||part.EndsWith(" ")||part.IndexOfAny(Path.GetInvalidFileNameChars())>=0||Regex.IsMatch(part,@"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)",RegexOptions.IgnoreCase))throw new IOException("Invalid file name: "+part);
+   }
+   string basePath=Path.GetFullPath(root).TrimEnd('\\')+"\\",p=Path.GetFullPath(Path.Combine(basePath,rel));
+   if(!p.StartsWith(basePath,StringComparison.OrdinalIgnoreCase))throw new IOException("Path escaped");
+   return p;
+  }
+  public static void Plain(string root){
+   for(DirectoryInfo d=new DirectoryInfo(root);d!=null;d=d.Parent)
+    if(d.Exists&&(d.Attributes&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked directory: "+d.FullName);
+  }
+  static void CheckFile(string p){
+   if((File.GetAttributes(p)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)throw new IOException("Expected regular file: "+p);
+  }
+  public static string Version(string path){
+   CheckFile(path);
+   var v=System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+   if(String.IsNullOrWhiteSpace(v.FileVersion))throw new IOException("No file version: "+path);
+   return String.Format("{0}.{1}.{2}.{3}",v.FileMajorPart,v.FileMinorPart,v.FileBuildPart,v.FilePrivatePart);
+  }
+  void Check(){if(stop)throw new OperationCanceledException("Cancelled");}
+  void Walk(string root,string folder,List<string> files){
+   foreach(string p in Directory.EnumerateFileSystemEntries(folder)){
+    Check();string rel=p.Substring(root.Length);
+    if(Omit(rel))continue;
+    var a=File.GetAttributes(p);
+    if((a&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked entry: "+rel);
+    if((a&FileAttributes.Directory)!=0)Walk(root,p,files);
+    else {files.Add(rel);if(files.Count>50000)throw new IOException("Too many files");}
+   }
+  }
+  const long Max=8589934592L;
+  void Pump(Stream input,Stream output,long left,bool progress){
+   byte[] buf=new byte[81920];long total=left;
+   while(left>0){
+    Check();int n=input.Read(buf,0,(int)Math.Min(left,buf.Length));
+    if(n<=0)throw new EndOfStreamException("Transfer stopped");
+    output.Write(buf,0,n);left-=n;
+    if(progress)Percent=(int)((total-left)*80/total);
+   }
+  }
+  public void Pack(string root,string path){
+   root=Path.GetFullPath(root).TrimEnd('\\')+"\\";
+   Plain(root);CheckFile(root+"Morabaa 7.exe");CheckFile(root+"ServerName.txt");
+   if(Path.GetFullPath(path).StartsWith(root,StringComparison.OrdinalIgnoreCase))throw new IOException("Choose the program folder only");
+   var list=new List<string>(); Walk(root,root,list);
+   long size=0;int count=0;
+   using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+   using(var zip=new ZipArchive(file,ZipArchiveMode.Create)){
+    foreach(string rel in list){
+     Check();CheckFile(root+rel);
+     using(var src=File.OpenRead(root+rel)){
+      size+=src.Length;if(size>Max)throw new IOException("Folder exceeds 8 GiB");
+      using(var dst=zip.CreateEntry(rel.Replace('\\','/'),CompressionLevel.Fastest).Open())Pump(src,dst,src.Length,false);
+     }
+     Percent=++count*100/list.Count;Status="Packing "+count+" / "+list.Count;
+    }
+   }
+  }
+  public void Unpack(string path,string stage){
+   Plain(stage);
+   using(var file=File.OpenRead(path))
+   using(var zip=new ZipArchive(file,ZipArchiveMode.Read)){
+    if(zip.Entries.Count>50000)throw new IOException("Too many files");
+    long size=0;int count=0;
+    foreach(var entry in zip.Entries){
+     string p=SafePath(stage,entry.FullName);
+     if(entry.Length>Max-size)throw new IOException("Archive too large");size+=entry.Length;
+     string parent=Path.GetDirectoryName(p);Plain(parent);Directory.CreateDirectory(parent);Plain(parent);
+     using(var src=entry.Open())
+     using(var dst=new FileStream(p,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+      Pump(src,dst,entry.Length,false);if(src.ReadByte()!=-1)throw new IOException("Invalid entry size");
+     }
+     Percent=80+ ++count*19/zip.Entries.Count;
+    }
+   }
+   CheckFile(Path.Combine(stage,"Morabaa 7.exe"));CheckFile(Path.Combine(stage,"ServerName.txt"));
+  }
+  void Run(Action action){
+   var thread=new Thread(delegate(){try{action();}catch(Exception e){if(!stop)Error=e.GetBaseException().Message;}finally{Code="";Finished=true;}});
+   thread.IsBackground=true;thread.Start();
+  }
+  public void Serve(string ip,int prefix,string root,string archive,X509Certificate2 cert,int sqlPort,string sqlName){
+   Run(delegate(){
+    try{
+     IPAddress address=IPAddress.Parse(ip);
+     if(!Private(address)||prefix<8||prefix>30)throw new IOException("Invalid LAN address");
+     string version=Version(Path.Combine(root,"Morabaa 7.exe"));
+     Status="Preparing files"; Pack(root,archive);
+     byte[] secret=new byte[16];using(var rng=RandomNumberGenerator.Create())rng.GetBytes(secret);
+     using(var file=File.OpenRead(archive)){
+      string hash=Digest(file);Check();
+      listener=new TcpListener(address,Port);listener.Start(6);
+      try{
+       var end=DateTime.UtcNow.AddMinutes(30);
+       Code=ip+"/"+prefix+"-"+Pin(cert)+"-"+Hex(secret);
+       int sent=0;Percent=100;
+       while(!stop&&DateTime.UtcNow<end){
+        Status="Ready | Sent: "+sent+" | "+Math.Ceiling((end-DateTime.UtcNow).TotalMinutes)+" min";
+        if(!listener.Pending()){Thread.Sleep(250);continue;}
+        using(var c=listener.AcceptTcpClient()){
+         active=c;var peer=((IPEndPoint)c.Client.RemoteEndPoint).Address;
+         if(!SameNet(address,peer,prefix))continue;
+         try{
+          c.ReceiveTimeout=8000;c.SendTimeout=15000;
+          using(var tls=new SslStream(c.GetStream(),false)){
+           tls.AuthenticateAsServer(cert,false,SslProtocols.Tls12,false);
+           var reader=new BinaryReader(tls);byte[] auth=reader.ReadBytes(32);
+           if(auth.Length!=32||Encoding.ASCII.GetString(auth)!=Hex(secret))continue;
+           byte op=reader.ReadByte();if(op>1)continue;
+           var writer=new BinaryWriter(tls);
+           writer.Write("M7-LINK-1");writer.Write(sqlName);writer.Write(sqlPort);writer.Write(version);
+           writer.Write(file.Length);writer.Write(hash);writer.Flush();
+           if(op==1){Status="Sending to "+peer;file.Position=0;Pump(file,tls,file.Length,true);tls.Flush();sent++;Percent=100;}
+          }
+         }catch(IOException){}catch(AuthenticationException){}catch(SocketException){}
+         finally{active=null;}
+        }
+       }
+      }finally{listener.Stop();}
+     }
+    }finally{if(File.Exists(archive))File.Delete(archive);}
+   });
+  }
+  public string SqlName,AppVersion;
+  public int SqlPort;
+  public void Receive(string code,string archive,string stage,bool infoOnly,string localIP){
+   Run(delegate(){
+    var m=Regex.Match(code,@"^([0-9.]+)/([0-9]{1,2})-([A-F0-9]{32})-([A-F0-9]{32})$");
+    if(!m.Success)throw new IOException("Invalid pairing code");
+    var target=IPAddress.Parse(m.Groups[1].Value);
+    if(!Private(target))throw new IOException("LAN address required");
+    Status="Connecting";
+    using(var c=new TcpClient(AddressFamily.InterNetwork)){
+     active=c;c.ReceiveTimeout=15000;c.SendTimeout=8000;
+     c.Client.Bind(new IPEndPoint(IPAddress.Parse(localIP),0));
+     if(!c.ConnectAsync(target,Port).Wait(10000))throw new TimeoutException("LAN connection timeout");
+     using(var tls=new SslStream(c.GetStream(),false,delegate(object sender,X509Certificate cert,X509Chain chain,SslPolicyErrors errors){return cert!=null&&Pin(cert)==m.Groups[3].Value;})){
+      tls.AuthenticateAsClient("morabaa-link",null,SslProtocols.Tls12,false);
+      tls.Write(Encoding.ASCII.GetBytes(m.Groups[4].Value));tls.WriteByte((byte)(infoOnly?0:1));tls.Flush();
+      var reader=new BinaryReader(tls);
+      if(reader.ReadString()!="M7-LINK-1")throw new IOException("Invalid session");
+      SqlName=reader.ReadString();SqlPort=reader.ReadInt32();AppVersion=reader.ReadString();
+      long size=reader.ReadInt64();string hash=reader.ReadString();
+      if(size<1||size>Max||SqlPort<1||SqlPort>65535)throw new IOException("Invalid metadata");
+      if(infoOnly){Percent=100;Result="OK";return;}
+      Status="Downloading";
+      using(var output=new FileStream(archive,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+       Pump(tls,output,size,true);Status="Verifying SHA-256";output.Position=0;
+       if(Digest(output)!=hash)throw new IOException("ZIP hash mismatch");
+      }
+     }
+    }
+    Check();Status="Extracting";Unpack(archive,stage);Check();
+    if(Version(Path.Combine(stage,"Morabaa 7.exe"))!=AppVersion)throw new IOException("Version mismatch");
+    Result="OK";Percent=100;
+   });
+  }
+  public void Dispose(){stop=true;try{if(active!=null)active.Close();}catch{}try{if(listener!=null)listener.Stop();}catch{}}
+ }
+}
+
+'@
+}}
+function Get-LinkSql($folder) {
+    $config=Join-Path $folder 'ServerName.txt'
+    [MorabaaLink.Session]::Plain($folder)
+    $item=Get-Item -LiteralPath $config -Force
+    if($item.Length -gt 1024 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid ServerName.txt'}
+    $value=[IO.File]::ReadAllText($config).Trim()
+    if($value -notmatch '^(?:tcp:)?(?<machine>[a-zA-Z0-9._-]+|\(local\))(?:\\(?<instance>[a-zA-Z0-9_$-]+))?(?:,(?<port>[0-9]{1,5}))?$'){throw 'راجع محتوى ServerName.txt'}
+    [pscustomobject]@{Name=$value;Machine=$Matches.machine;Instance=$Matches.instance;Port=[int]$Matches.port}
+}
+function Get-LinkAddress([string]$machine){
+    if($machine -in @('.','(local)','localhost')){$machine=$env:COMPUTERNAME}
+    $ips=@([Net.Dns]::GetHostAddresses($machine)|Where-Object {[MorabaaLink.Session]::Private($_)}|ForEach-Object IPAddressToString|Sort-Object -Unique)
+    if(!$ips.Count){throw "تعذر تحديد عنوان محلي للسيرفر $machine"}
+    $ips
+}
+function Get-LinkPort($sql,$ip,[string]$override){
+    if($override -and ($override -notmatch '^[0-9]{1,5}$' -or [int]$override -notin 1..65535)){throw 'منفذ SQL غير صحيح'}
+    if($sql.Port){if($sql.Port -gt 65535 -or ($override -and [int]$override -ne $sql.Port)){throw 'المنفذ يتعارض مع ServerName.txt'};return $sql.Port}
+    if($override){return [int]$override}
+    $service=if($sql.Instance){'MSSQL$'+$sql.Instance}else{'MSSQLSERVER'}
+    $svc=Get-CimInstance Win32_Service -Filter "Name='$service'" -ErrorAction Stop
+    if(!$svc -or !$svc.ProcessId){throw "تحقق من تشغيل $service على الرئيسية"}
+    $ports=@(Get-NetTCPConnection -State Listen -OwningProcess $svc.ProcessId | Where-Object { $_.LocalAddress -in @('0.0.0.0',$ip) } | ForEach-Object LocalPort | Sort-Object -Unique)
+    if($ports.Count -ne 1){throw "حدد منفذ SQL يدوياً. المنافذ المتاحة $($ports -join ', ')"}
+    return [int]$ports[0]
+}
+function Test-LinkTcp($ip,[int]$port){
+    $c=New-Object Net.Sockets.TcpClient
+    try{return ($c.ConnectAsync([Net.IPAddress]::Parse($ip),$port).Wait(3500) -and $c.Connected)}catch{return $false}finally{$c.Dispose()}
+}
+function Get-LinkSqlBrowserPort($ip,$instance){
+    if(!$instance){return 1433}
+    $u=New-Object Net.Sockets.UdpClient
+    try{
+        $u.Client.ReceiveTimeout=2500;$u.Connect([Net.IPAddress]::Parse($ip),1434)
+        $bytes=[byte[]](@(4)+[Text.Encoding]::ASCII.GetBytes($instance)+@(0))
+        [void]$u.Send($bytes,$bytes.Length)
+        $endpoint=[Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+        $data=$u.Receive([ref]$endpoint)
+        if($data.Length -gt 3 -and $data[0] -eq 5 -and [Text.Encoding]::ASCII.GetString($data,3,$data.Length-3) -match '(?:^|;)tcp;([0-9]{1,5});'){return [int]$Matches[1]}
+        return 0
+    }catch{return 0}finally{$u.Dispose()}
+}
+function Get-LinkNics {
+    try{$physical=@(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Status -eq 'Up')}catch{$physical=@()}
+    if(!$physical.Count){
+        foreach($a in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){
+            if($a.OperationalStatus -ne 'Up' -or $a.NetworkInterfaceType -notin @('Ethernet','Wireless80211')){continue}
+            foreach($u in $a.GetIPProperties().UnicastAddresses){
+                if($u.Address.AddressFamily -ne 'InterNetwork'){continue}
+                $bits=($u.IPv4Mask.GetAddressBytes()|ForEach-Object {[Convert]::ToString($_,2).Replace('0','')}) -join ''
+                $addr=$u.Address.IPAddressToString
+                [pscustomobject]@{Index=$a.GetIPProperties().GetIPv4Properties().Index;Wired=$false;IP=$addr;Prefix=$bits.Length;Label="$($a.NetworkInterfaceType) | $($a.Name) | $addr/$($bits.Length) | read only"}
+            }
+        }
+        return
+    }
+    foreach($adapter in $physical){
+        $idx=$adapter.ifIndex
+        $wired=([int]$adapter.InterfaceType -eq 6)
+        $kind=if($wired){'Ethernet'}elseif([int]$adapter.InterfaceType -eq 71){'Wi-Fi'}else{'Other'}
+        $addresses=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object AddressState -eq 'Preferred')
+        foreach($addr in $addresses){
+            [pscustomobject]@{Index=$idx;Wired=$wired;IP=$addr.IPAddress;Prefix=[int]$addr.PrefixLength;Label="$kind | $($adapter.Name) | $($addr.IPAddress)/$($addr.PrefixLength) | $($addr.PrefixOrigin)"}
+        }
+    }
+}
+function Get-LinkPair([string]$value){
+    if($value.Trim() -notmatch '^([0-9.]+)/([0-9]{1,2})-[0-9a-f]{32}-[0-9a-f]{32}$'){throw 'الصق رمز الربط كاملاً من الرئيسية'}
+    $ip=[Net.IPAddress]::Parse($Matches[1]);$prefix=[int]$Matches[2]
+    if(![MorabaaLink.Session]::Private($ip) -or $prefix -lt 8 -or $prefix -gt 30){throw 'عنوان الشبكة غير صالح'}
+    [pscustomobject]@{IP=$ip.IPAddressToString;Prefix=$prefix}
+}
+function Get-LinkMask([int]$prefix){
+    if($prefix -lt 1 -or $prefix -gt 32){throw 'Invalid prefix'}
+    return ((0..3|ForEach-Object {256-[int][Math]::Pow(2,8-[Math]::Max(0,[Math]::Min(8,($prefix-8*$_))))}) -join '.')
+}
+function Test-LinkHost($ip,$pair){
+    $n=[Net.IPAddress]::Parse($ip)
+    if(![MorabaaLink.Session]::SameNet($n,$pair.IP,$pair.Prefix) -or $ip -eq $pair.IP){return $false}
+    $bytes=$n.GetAddressBytes();[array]::Reverse($bytes)
+    $mask=[long][Math]::Pow(2,32-$pair.Prefix)-1
+    $part=([long][BitConverter]::ToUInt32($bytes,0) -band $mask)
+    return ($part -ne 0 -and $part -ne $mask)
+}
+function Get-LinkSuggestion($nic,$pair){
+    if(Test-LinkHost $nic.IP $pair){return $nic.IP}
+    $b=([Net.IPAddress]::Parse($pair.IP)).GetAddressBytes()
+    foreach($step in @(1,-1,2,-2)){
+        $last=[int]$b[3]+$step
+        if($last -lt 2 -or $last -gt 254){continue}
+        $candidate=($b[0..2] -join '.')+'.'+$last
+        if(Test-LinkHost $candidate $pair){return $candidate}
+    }
+    return ''
+}
+function Confirm-LinkChange($message){
+    return ([Windows.Forms.MessageBox]::Show($window,$message,'تأكيد التغيير','YesNo','Warning','Button2') -eq 'Yes')
+}
+function Set-LinkFirewall {
+    $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
+    $on=@($profiles | Where-Object Enabled -eq 'True' | ForEach-Object Name)
+    if(!$on.Count){return 'الجدار مطفأ مسبقاً'}
+    if(!(Confirm-LinkChange "إطفاء جدار حماية Windows بالكامل على هذه الرئيسية؟ يشمل Domain وPrivate وPublic ويستمر بعد انتهاء الربط. هذا يعرّض خدمات أخرى للشبكة. اختر لا للإبقاء عليه.")){return 'بقي الجدار بحالته السابقة'}
+    $file=Join-Path $env:LOCALAPPDATA ('Morabaa-Firewall-'+[Guid]::NewGuid().ToString('N')+'.json')
+    $profiles | Select-Object Name,Enabled | ConvertTo-Json | Set-Content -LiteralPath $file -Encoding UTF8
+    try{
+        Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled False -ErrorAction Stop
+        if(@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -eq 'True').Count){throw 'تعذر تطبيق التغيير. راجع سياسة Windows'}
+    }catch{Set-NetFirewallProfile -Profile $on -Enabled True -ErrorAction SilentlyContinue;throw}
+    "تم إطفاء الجدار. سجل الحالة السابقة $file"
+}
+function Set-LinkEthernet($nic,$pair,$candidate){
+    if(!$nic.Wired){throw 'تغيير العنوان متاح للكيبل فقط'}
+    $idx=[int]$nic.Index
+    $adapter=Get-NetAdapter -InterfaceIndex $idx
+    if([int]$adapter.InterfaceType -ne 6 -or $adapter.Status -ne 'Up'){throw 'راجع اختيار كارت الكيبل'}
+    $candidate=([Net.IPAddress]::Parse($candidate)).IPAddressToString
+    if(!(Test-LinkHost $candidate $pair)){throw 'اختر عنوان فرعية صالحاً ضمن شبكة الرئيسية'}
+    $current=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4)
+    $routes=@(Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    if($current.Count -ne 1 -or $current[0].IPAddress -ne $nic.IP -or $routes.Count -gt 1){throw 'إعدادات الشبكة متعددة أو تغيّرت. راجعها يدوياً'}
+    $old=$current[0];$dhcp=(Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4).Dhcp -eq 'Enabled'
+    if(!$dhcp -and $candidate -eq $old.IPAddress -and $old.PrefixLength -eq $pair.Prefix){return 'العنوان ثابت ومتطابق'}
+    $gateway='none'
+    if($routes.Count){
+        $gateway=([Net.IPAddress]::Parse($routes[0].NextHop)).IPAddressToString
+        if(![MorabaaLink.Session]::SameNet($gateway,$candidate,$pair.Prefix) -or $gateway -eq $candidate){throw 'البوابة الحالية خارج النطاق أو تتعارض مع العنوان. راجع مسؤول الشبكة'}
+    }
+    if($candidate -ne $old.IPAddress){
+        $ping=New-Object Net.NetworkInformation.Ping
+        try{if($ping.Send($candidate,800).Status -eq 'Success'){throw 'العنوان مستخدم'}}finally{$ping.Dispose()}
+        if(Get-NetNeighbor -IPAddress $candidate -ErrorAction SilentlyContinue|Where-Object State -in @('Reachable','Stale','Permanent','Delay','Probe')){throw 'العنوان موجود بجدول الشبكة'}
+    }
+    $dns=@((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4).ServerAddresses | Where-Object {$_} | ForEach-Object {([Net.IPAddress]::Parse($_)).IPAddressToString})
+    $key='HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\'+([guid]$adapter.InterfaceGuid).ToString('B')
+    $manualDns=(Get-ItemProperty -LiteralPath $key -Name NameServer -ErrorAction SilentlyContinue).NameServer
+    if($manualDns -and !$dns.Count){throw 'تعذر حفظ إعدادات DNS'}
+    if(!(Confirm-LinkChange "تثبيت عنوان Ethernet من $($old.IPAddress) إلى $candidate/$($pair.Prefix) والبوابة $gateway ؟ تأكد من حجزه أو استثنائه من DHCP. قد ينقطع AnyDesk. سترجع الإعدادات خلال 90 ثانية إذا لم تؤكد الاتصال. لا تعد تشغيل الجهاز.")){return 'لم تتغير الشبكة'}
+    $backup=Join-Path $env:LOCALAPPDATA ('Morabaa-IP-'+[guid]::NewGuid().ToString('N')+'.json')
+    @{Index=$idx;Guid=$adapter.InterfaceGuid;IP=$old.IPAddress;Prefix=$old.PrefixLength;Dhcp=$dhcp;Gateway=$gateway;Dns=$dns;ManualDns=[bool]$manualDns} | ConvertTo-Json | Set-Content -LiteralPath $backup -Encoding UTF8
+    $undo=if($dhcp){"interface ipv4 set address name=$idx source=dhcp"}else{"interface ipv4 set address name=$idx source=static address=$($old.IPAddress) mask=$(Get-LinkMask $old.PrefixLength) gateway=$gateway"}
+    $restoreDns=if($manualDns){"Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 | Set-DnsClientServerAddress -ServerAddresses @('"+($dns -join "','")+"')"}else{"Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 | Set-DnsClientServerAddress -ResetServerAddresses"}
+    $id='Local\MorabaaIP'+[guid]::NewGuid().ToString('N')
+    $saved=[Threading.EventWaitHandle]::new($false,'ManualReset',$id)
+    $ready=[Threading.EventWaitHandle]::new($false,'ManualReset',($id+'Ready'))
+    try{
+        $watch='$ErrorActionPreference="Stop";$task=[Threading.EventWaitHandle]::OpenExisting("'+$id+'");$ready=[Threading.EventWaitHandle]::OpenExisting("'+$id+'Ready");[void]$ready.Set();if(!$task.WaitOne(90000)){& "$env:SystemRoot\System32\netsh.exe" '+$undo+';'+$restoreDns+'}'
+        $watcher=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-Command',('"'+$watch.Replace('"','\"')+'"')) -PassThru
+        if(!$ready.WaitOne(8000) -or $watcher.HasExited){throw 'لم يبدأ مؤقت الاسترجاع، لم يتغير العنوان'}
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        & "$env:SystemRoot\System32\netsh.exe" interface ipv4 set address "name=$idx" source=static "address=$candidate" "mask=$(Get-LinkMask $pair.Prefix)" "gateway=$gateway" | Out-Null
+        if($LASTEXITCODE){throw 'تعذر تثبيت العنوان. انتظر الاسترجاع'}
+        if($dns.Count){Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 | Set-DnsClientServerAddress -ServerAddresses $dns}
+        Start-Sleep -Seconds 3
+        if(!(Get-NetIPAddress -InterfaceIndex $idx -IPAddress $candidate -AddressState Preferred -ErrorAction SilentlyContinue) -or !(Test-LinkTcp $pair.IP 18767)){throw 'فشل الاتصال بالرئيسية. انتظر الاسترجاع خلال 90 ثانية'}
+        if((Confirm-LinkChange "هل ما زال AnyDesk يعمل وتريد الاحتفاظ بالعنوان $candidate ؟ أكّد قبل مرور 90 ثانية.") -and $timer.Elapsed.TotalSeconds -lt 85 -and !$watcher.HasExited){
+            [void]$saved.Set();return "تم تثبيت العنوان. النسخة السابقة $backup"
+        }
+        return "لم يتم التأكيد بوقته. انتظر رجوع الشبكة خلال 90 ثانية. النسخة $backup"
+    }finally{$ready.Dispose();$saved.Dispose()}
+}
+
+function Get-LinkDestination($text){
+    if($text -notmatch '^[a-zA-Z]:\\' -or $text.Substring(2) -match '[:*?<>|"]'){throw 'اختر مجلداً محلياً صالحاً'}
+    $dest=[IO.Path]::GetFullPath($text).TrimEnd('\')
+    $parent=[IO.Path]::GetDirectoryName($dest)
+    if(!$parent -or !(Test-Path -LiteralPath $parent -PathType Container)){throw 'اختر مجلداً جديداً داخل مسار موجود'}
+    [MorabaaLink.Session]::Plain($dest)
+    if(Test-Path -LiteralPath $dest){throw 'مسار التنصيب موجود. اختر اسماً جديداً أو استخدم تحديث الفرعية'}
+    if([IO.Path]::GetFileName($dest) -match '[. ]$'){throw 'راجع اسم المجلد'}
+    return $dest
+}
+function Write-LinkLog([string]$line){$report.AppendText($line+[Environment]::NewLine);$report.ScrollToCaret();$window.Refresh()}
+function Test-LinkSqlTarget($sql,$ip,[int]$port){
+    if(!(Test-LinkTcp $ip $port)){throw "تعذر الوصول إلى منفذ SQL $ip,$port"}
+    Write-LinkLog "TCP   $ip,$port   OK"
+    if($sql.Machine -in @('.','localhost','(local)')){return $false}
+    try{$resolved=@(Get-LinkAddress $sql.Machine)}catch{return $false}
+    if($resolved.Count -ne 1 -or $resolved[0] -ne $ip){return $false}
+    if($sql.Port){return $sql.Port -eq $port}
+    return (Get-LinkSqlBrowserPort $ip $sql.Instance) -eq $port
+}
+function Repair-LinkTarget($folder,$ip,$port){
+    $file=Join-Path $folder 'ServerName.txt'
+    $save=$file+'.'+[guid]::NewGuid().ToString('N')+'.bak'
+    $temp=$file+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    try{
+        [IO.File]::WriteAllText($temp,"$ip,$port",[Text.Encoding]::ASCII)
+        [IO.File]::Replace($temp,$file,$save)
+    }finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
+    return $save
+}
+function Invoke-LinkDiagnosis {
+    $dir=$directoryBox.Text.Trim()
+    $sql=Get-LinkSql $dir
+    $ver=[MorabaaLink.Session]::Version((Join-Path $dir 'Morabaa 7.exe'))
+    Write-LinkLog "Morabaa 7   $ver   |   SQL   $($sql.Name)"
+    $pair=$null
+    if($codeBox.Text.Trim()){
+        $pair=Get-LinkPair $codeBox.Text
+        $ip=$pair.IP
+    }else{
+        $resolved=@(Get-LinkAddress $sql.Machine)
+        if($resolved.Count -ne 1){throw 'أكثر من عنوان. الصق رمز الربط من الرئيسية المحددة'}
+        $ip=$resolved[0]
+    }
+    Write-LinkLog "IPv4   $ip"
+    if($pair){Start-LinkReceive $true;return}
+    $port=$sql.Port
+    if($portBox.Text.Trim()){ $port=[int]$portBox.Text.Trim() }
+    if(!$port){$port=Get-LinkSqlBrowserPort $ip $sql.Instance}
+    if($port -lt 1 -or $port -gt 65535){throw 'تعذر اكتشاف المنفذ. اكتب منفذ SQL أو الصق رمز الرئيسية'}
+    if(!(Test-LinkSqlTarget $sql $ip $port)){throw 'راجع اسم السيرفر أو SQL Browser. استخدم رمز الربط لتصحيح الملف'}
+    Write-LinkLog 'الاسم والمنفذ متاحان. لفحص تطابق الإصدار استخدم رمز الرئيسية.'
+    $track.Value=100
+}
+function Start-LinkServe {
+    $nic=$nics[$nicBox.SelectedIndex]
+    $root=[IO.Path]::GetFullPath($directoryBox.Text.Trim())
+    if($root.TrimEnd('\') -eq [IO.Path]::GetPathRoot($root).TrimEnd('\')){throw 'اختر مجلد البرنامج فقط'}
+    if(![MorabaaLink.Session]::Private($nic.IP)){throw 'اختر كارت شبكة محلية بعنوان خاص'}
+    $sql=Get-LinkSql $root
+    $local=@('.','localhost','(local)','127.0.0.1',$env:COMPUTERNAME,$nic.IP)
+    if($sql.Machine -notin $local -and $nic.IP -notin @(Get-LinkAddress $sql.Machine)){throw 'ServerName.txt يشير إلى حاسبة مختلفة'}
+    $ver=[MorabaaLink.Session]::Version((Join-Path $root 'Morabaa 7.exe'))
+    $port=Get-LinkPort $sql $nic.IP $portBox.Text.Trim()
+    if(!(Test-LinkTcp $nic.IP $port)){throw 'تحقق من تشغيل SQL وتفعيل TCP على العنوان المختار'}
+    Write-LinkLog "$env:COMPUTERNAME   $($nic.IP)   |   SQL   $($sql.Name)   TCP $port   |   $ver"
+    if(!(Confirm-LinkChange "مشاركة نسخة من مجلد المربع مع من يحمل الرمز لمدة 30 دقيقة؟ راجع ملفات الإعدادات والتراخيص وأي بيانات خاصة قبل المتابعة. سيتم استثناء Agent والكاش وقواعد البيانات والنسخ الاحتياطية المعروفة.")){return}
+    $rsa=[Security.Cryptography.RSA]::Create(2048)
+    try{
+        $req=[Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=morabaa-link',$rsa,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $temporary=$req.CreateSelfSigned([DateTimeOffset]::Now.AddMinutes(-5),[DateTimeOffset]::Now.AddHours(2))
+        try{$stateL.Cert=[Security.Cryptography.X509Certificates.X509Certificate2]::new($temporary.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx))}
+        finally{$temporary.Dispose()}
+    }finally{$rsa.Dispose()}
+    if($fireCheck.Checked){Write-LinkLog (Set-LinkFirewall)}
+    $stateL.Archive=Join-Path ([IO.Path]::GetTempPath()) ('MorabaaLink_'+[guid]::NewGuid().ToString('N')+'.zip')
+    $stateL.Job=[MorabaaLink.Session]::new()
+    $stateL.Job.Serve($nic.IP,$nic.Prefix,$root,$stateL.Archive,$stateL.Cert,$port,$sql.Name)
+    $stateL.Running=$true
+}
+function Start-LinkReceive([bool]$infoOnly){
+    $pair=Get-LinkPair $codeBox.Text
+    $nic=$nics[$nicBox.SelectedIndex]
+    if($nic.IP -eq $pair.IP){throw 'هذا عنوان الرئيسية نفسها. افتح الربط على الفرعية'}
+    if(![MorabaaLink.Session]::SameNet($nic.IP,$pair.IP,$pair.Prefix)){throw 'كارت الشبكة المختار خارج نطاق الرئيسية. راجع عنوان الكيبل أو اختيار الشبكة'}
+    if(!$infoOnly){
+        $stateL.Dest=Get-LinkDestination $directoryBox.Text.Trim()
+        $parent=[IO.Path]::GetDirectoryName($stateL.Dest)
+        $stateL.Stage=Join-Path $parent ('MorabaaStage_'+[guid]::NewGuid().ToString('N'))
+        [void](New-Item -Path $stateL.Stage -ItemType Directory -ErrorAction Stop)
+        $stateL.Archive=$stateL.Stage+'.zip'
+    }
+    $stateL.Job=[MorabaaLink.Session]::new()
+    $stateL.Info=$infoOnly
+    $stateL.Job.Receive($codeBox.Text.Trim().ToUpperInvariant(),$stateL.Archive,$stateL.Stage,$infoOnly,$nic.IP)
+    $stateL.Running=$true
+}
+function Complete-LinkReceive {
+    $job=$stateL.Job
+    $pair=Get-LinkPair $codeBox.Text
+    $ip=$pair.IP;$port=$job.SqlPort
+    $folder=if($stateL.Info){$directoryBox.Text.Trim()}else{$stateL.Stage}
+    $sql=Get-LinkSql $folder
+    if(!$stateL.Info -and $job.SqlName -ne $sql.Name){throw 'تغيّر ServerName.txt أثناء التجهيز. أعد تجهيز الرئيسية'}
+    Write-LinkLog "Main   $ip   |   SQL $($job.SqlName)   |   Morabaa $($job.AppVersion)"
+    $localVer=[MorabaaLink.Session]::Version((Join-Path $folder 'Morabaa 7.exe'))
+    if($localVer -ne $job.AppVersion){
+        Write-LinkLog "إصدار الفرعية $localVer يختلف عن الرئيسية. راجع التحديث ولا ترجع لإصدار أقدم."
+        if(!$stateL.Info){throw 'Version mismatch'}
+    }
+    $repair=!(Test-LinkSqlTarget $sql $ip $port)
+    if($repair){
+        Write-LinkLog 'اسم السيرفر لا يحدد الرئيسية المطلوبة أو المنفذ غير متاح بالاسم.'
+        if(!(Confirm-LinkChange "تعديل ServerName.txt على الفرعية إلى $ip,$port وحفظ نسخة من الملف السابق؟")){throw 'لم يتم تعديل الملف. راجع إعدادات الاتصال'}
+        $backupPath=Repair-LinkTarget $folder $ip $port
+        Write-LinkLog ('نسخة الإعداد السابق  '+[IO.Path]::GetFileName($backupPath))
+    }
+    if($stateL.Info){Write-LinkLog 'اكتمل فحص الملفات ومنفذ SQL. تحقق من تسجيل الدخول داخل البرنامج.';return}
+    $dest=Get-LinkDestination $stateL.Dest
+    [IO.Directory]::Move($stateL.Stage,$dest)
+    $stateL.Stage=''
+    $exe=Join-Path $dest 'Morabaa 7.exe'
+    Write-LinkLog "تم تثبيت الملفات في $dest"
+    $note='تم تنصيب الفرعية وفحص منفذ SQL. تأكّد من تسجيل الدخول داخل المربع.'
+    if($shortcutCheck.Checked){
+        try{
+            $desktop=[Environment]::GetFolderPath('DesktopDirectory')
+            $link=Join-Path $desktop 'Morabaa 7.lnk'
+            if(Test-Path -LiteralPath $link){$link=Join-Path $desktop ('Morabaa 7 - '+[guid]::NewGuid().ToString('N').Substring(0,6)+'.lnk')}
+            $shortcut=(New-Object -ComObject WScript.Shell).CreateShortcut($link)
+            $shortcut.TargetPath=$exe;$shortcut.WorkingDirectory=$dest;$shortcut.Save()
+        }catch{$note+=' تعذر إنشاء الاختصار.';Write-LinkLog $_.Exception.Message}
+    }
+    if($runCheck.Checked){
+        try{
+            $launch=[Diagnostics.ProcessStartInfo]::new($exe)
+            $launch.WorkingDirectory=$dest;$launch.UseShellExecute=$false
+            $launch.EnvironmentVariables.Remove('MORABAA_SQL_PASSWORD')
+            [void][Diagnostics.Process]::Start($launch)
+        }catch{$note+=' تعذر فتح البرنامج.';Write-LinkLog $_.Exception.Message}
+    }
+    [void][Windows.Forms.MessageBox]::Show($window,$note,'المربع','OK','Information')
+}
+function Clear-LinkSession {
+    if($stateL.Job){$stateL.Job.Dispose();$stateL.Job=$null}
+    if($stateL.Cert){
+        $stateL.Cert.Dispose();$stateL.Cert=$null
+    }
+    if($stateL.Stage -and [IO.Directory]::Exists($stateL.Stage)){
+        $d=[IO.DirectoryInfo]::new($stateL.Stage)
+        if($d.Name -match '^MorabaaStage_[a-f0-9]{32}$' -and $d.Parent.FullName -eq [IO.Path]::GetDirectoryName($stateL.Dest) -and !($d.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            try{[IO.Directory]::Delete($d.FullName,$true)}catch{Write-LinkLog "راجع مجلد التجهيز $d"}
+        }
+    }
+    if($stateL.Archive -and [IO.File]::Exists($stateL.Archive)){
+        try{[IO.File]::Delete($stateL.Archive)}catch{Write-LinkLog "راجع الملف المؤقت $($stateL.Archive)"}
+    }
+    $stateL.Stage='';$stateL.Archive='';$stateL.Running=$false
+    if($mode -eq 'Main'){$codeBox.Clear()}
+}
+function Show-LinkWindow([string]$mode,[switch]$Preview){
+    $window=New-Object Windows.Forms.Form
+    $window.ClientSize=[Drawing.Size]::new(700,588);$window.FormBorderStyle='FixedDialog';$window.StartPosition='CenterParent'
+    $window.BackColor=$canvas;$window.Font=$font;$window.MaximizeBox=$false;$window.AutoScaleMode='None'
+    $caption=@{Main='تجهيز الرئيسية';Branch='تنصيب وربط فرعية';Check='تشخيص وإصلاح الربط'}[$mode]
+    $window.Text="Morabaa 7  |  $caption"
+    $stateL=@{Running=$false;Job=$null;Cert=$null;Stage='';Archive='';Info=$false;Dest='';Stopping=$false}
+    $title=New-Label $window $caption 22 12 656 35 16 $true
+    $title.ForeColor=[MorabaaUiDarkV3.DrawUtil]::Green
+    $hint=@{Main='اترك هذه النافذة مفتوحة. انسخ الرمز للفرعيات فقط، وينتهي خلال 30 دقيقة.';Branch='الصق رمز الرئيسية. التنصيب يحتاج مساراً جديداً غير موجود.';Check='حدد مجلد الفرعية. الرمز اختياري لفحص الإصدار وإصلاح اسم السيرفر.'}[$mode]
+    $null=New-Label $window $hint 22 47 656 28 10
+    function New-LinkField($x,$y,$w){
+        $box=New-Object Windows.Forms.TextBox;$box.SetBounds($x,$y,$w,30);$box.BackColor=$surface;$box.ForeColor=$ink;$box.BorderStyle='FixedSingle';$box.Font=$font;$window.Controls.Add($box);return $box
+    }
+    function New-LinkCheck($label,$x,$width,$checked){
+        $box=New-Object Windows.Forms.CheckBox;$box.Text=$label;$box.RightToLeft='Yes';$box.SetBounds($x,295,$width,30);$box.ForeColor=$ink;$box.Checked=$checked;$window.Controls.Add($box);return $box
+    }
+    $null=New-Label $window 'مسار البرنامج' 405 78 273 22 10 $true
+    $directoryBox=New-LinkField 164 104 514
+    $choose=New-Button $window 'اختيار المسار' 22 99 130 34 $secondary
+    $choose.Add_Click({
+        $picker=New-Object Windows.Forms.FolderBrowserDialog
+        try{if($picker.ShowDialog($window) -eq 'OK'){
+            $directoryBox.Text=if($mode -eq 'Branch'){Join-Path $picker.SelectedPath 'Morabaa7'}else{$picker.SelectedPath}
+        }}finally{$picker.Dispose()}
+    })
+    if($mode -eq 'Branch'){$directoryBox.Text=if(Test-Path -LiteralPath 'D:\' -PathType Container){'D:\Morabaa7'}else{'C:\Morabaa7'}}
+    else{
+        $directoryBox.Text=$pathBox.Text
+        if(!$Preview -and !$directoryBox.Text){$paths=@(Get-LiveMorabaaPaths);if($paths.Count -eq 1){$directoryBox.Text=[IO.Path]::GetDirectoryName($paths[0])}}
+    }
+    $null=New-Label $window 'كارت الشبكة والعنوان الحالي' 256 138 422 23 10 $true
+    $nicBox=New-Object Windows.Forms.ComboBox;$nicBox.SetBounds(22,165,656,34);$nicBox.DropDownStyle='DropDownList';$nicBox.FlatStyle='Flat';$nicBox.BackColor=$surface;$nicBox.ForeColor=$ink;$window.Controls.Add($nicBox)
+    $null=New-Label $window 'رمز الربط المؤقت' 360 197 318 23 10 $true
+    $codeBox=New-LinkField 164 223 514;$codeBox.ReadOnly=$mode -eq 'Main'
+    $clipButton=New-Button $window $(if($mode -eq 'Main'){'نسخ الرمز'}else{'لصق الرمز'}) 22 219 130 34 $secondary
+    $clipButton.Add_Click({try{if($mode -eq 'Main'){if($codeBox.Text){[Windows.Forms.Clipboard]::SetText($codeBox.Text)}}else{$codeBox.Text=[Windows.Forms.Clipboard]::GetText().Trim()}}catch{Write-LinkLog $_.Exception.Message}})
+    $portBox=New-LinkField 22 263 92
+    $portLabel=New-Label $window 'منفذ SQL  •  اتركه فارغاً للاكتشاف' 120 261 558 27
+    $fireCheck=New-LinkCheck 'إطفاء جدار حماية Windows بالكامل على الرئيسية بعد التأكيد' 22 656 $false
+    $fireCheck.Visible=$mode -eq 'Main'
+    $runCheck=New-LinkCheck 'تشغيل البرنامج بعد الربط' 22 300 $true
+    $shortcutCheck=New-LinkCheck 'إنشاء اختصار سطح المكتب' 335 343 $true
+    $runCheck.Visible=$shortcutCheck.Visible=$mode -eq 'Branch'
+    $ipBox=New-LinkField 22 263 165
+    $ipButton=New-Button $window 'تثبيت IP للكيبل' 196 258 165 34 $secondary
+    $ipLabel=New-Label $window 'عنوان مقترح، راجع حجز DHCP' 367 260 311 28 9
+    $ipBox.Visible=$ipButton.Visible=$ipLabel.Visible=$mode -eq 'Branch'
+    $portBox.Visible=$portLabel.Visible=$mode -ne 'Branch'
+    $track=New-Object MorabaaUiDarkV3.ProgressTrack;$track.SetBounds(22,337,656,10);$track.Maximum=100;$window.Controls.Add($track)
+    $statusL=New-Label $window 'جاهز' 22 352 656 27 10 $true
+    $report=New-Object Windows.Forms.RichTextBox;$report.SetBounds(22,386,656,122);$report.BackColor=$blue;$report.ForeColor=$white;$report.ReadOnly=$true;$report.BorderStyle='None';$report.DetectUrls=$false;$window.Controls.Add($report)
+    $stopButton=New-Button $window 'إغلاق' 22 525 140 43 $secondary
+    $startLink=New-Button $window $caption 176 525 502 43
+    $poll=New-Object Windows.Forms.Timer;$poll.Interval=250
+    $nics=@()
+    if(!$Preview){try{$nics=@(Get-LinkNics)}catch{Write-LinkLog $_.Exception.Message}}
+    foreach($nic in $nics){[void]$nicBox.Items.Add($nic.Label)}
+    function Update-LinkSuggestion {
+        if($mode -ne 'Branch'){return}
+        $ipBox.Clear();$ipButton.Enabled=$false
+        if($nicBox.SelectedIndex -lt 0){return}
+        $n=$nics[$nicBox.SelectedIndex]
+        if(!$n.Wired){$ipLabel.Text='سيبقى عنوان الشبكة بدون تغيير';return}
+        try{$p=Get-LinkPair $codeBox.Text;$ipBox.Text=Get-LinkSuggestion $n $p;$ipButton.Enabled=$true;$ipLabel.Text='تأكد من حجز العنوان قبل التثبيت'}catch{$ipLabel.Text='الصق رمز الرئيسية لاقتراح عنوان'}
+    }
+    $nicBox.Add_SelectedIndexChanged({Update-LinkSuggestion})
+    $codeBox.Add_TextChanged({Update-LinkSuggestion})
+    if($nics.Count -eq 1){$nicBox.SelectedIndex=0}elseif(!$Preview){Write-LinkLog 'اختر كارت الشبكة المتصل بالرئيسية. إذا لم يظهر أي كارت تأكد من الاتصال.'}
+    $ipButton.Add_Click({
+        $ipButton.Enabled=$false
+        try{
+            $selectedNic=$nics[$nicBox.SelectedIndex]
+            $message=Set-LinkEthernet $selectedNic (Get-LinkPair $codeBox.Text) $ipBox.Text.Trim()
+            Write-LinkLog $message
+            if($message -like 'تم تثبيت*'){
+                $updated=@(Get-LinkNics | Where-Object Index -eq $selectedNic.Index)
+                if($updated.Count -eq 1){
+                    $nics[$nicBox.SelectedIndex]=$updated[0]
+                    $nicBox.Items[$nicBox.SelectedIndex]=$updated[0].Label
+                }else{Write-LinkLog 'أعد فتح نافذة الربط لتحديث العنوان.'}
+            }
+        }catch{Write-LinkLog $_.Exception.Message}
+        finally{$ipButton.Enabled=$true}
+    })
+    function Set-LinkBusy([bool]$busy){
+        foreach($control in @($directoryBox,$choose,$nicBox,$startLink,$portBox,$fireCheck,$runCheck,$shortcutCheck,$ipBox)){$control.Enabled=!$busy}
+        $ipButton.Enabled=(!$busy -and $nicBox.SelectedIndex -ge 0 -and $nics[$nicBox.SelectedIndex].Wired)
+        $codeBox.ReadOnly=($mode -eq 'Main' -or $busy)
+        $clipButton.Enabled=($mode -eq 'Main' -or !$busy)
+        $stopButton.Text=if($busy){'إيقاف'}else{'إغلاق'}
+    }
+    $startLink.Add_Click({
+        if($stateL.Running){return}
+        $report.Clear();$track.Value=0;$stateL.Stopping=$false
+        try{
+            if($nicBox.SelectedIndex -lt 0){throw 'اختر كارت الشبكة'}
+            Set-LinkBusy $true
+            Write-LinkLog $nics[$nicBox.SelectedIndex].Label
+            switch($mode){
+                'Main' {Start-LinkServe}
+                'Check' {Invoke-LinkDiagnosis}
+                'Branch' {Start-LinkReceive $false}
+            }
+            if($stateL.Running){$poll.Start()}else{Set-LinkBusy $false}
+        }catch{$statusL.Text='راجع السجل وحاول مجدداً';Write-LinkLog $_.Exception.Message;Clear-LinkSession;Set-LinkBusy $false}
+    })
+    $poll.Add_Tick({
+        $job=$stateL.Job
+        if(!$job){return}
+        $statusL.Text=$job.Status;$track.Value=$job.Percent
+        if($mode -eq 'Main' -and $job.Code -and !$codeBox.Text){$codeBox.Text=$job.Code;Write-LinkLog 'الرئيسية جاهزة. انسخ الرمز واترك النافذة مفتوحة.'}
+        if(!$job.Finished){return}
+        $poll.Stop()
+        try{
+            if($stateL.Stopping){$statusL.Text='تم إيقاف العملية'}
+            elseif($job.Error){throw $job.Error}
+            elseif($mode -eq 'Main'){$statusL.Text='انتهت جلسة المشاركة'}
+            elseif($job.Result -eq 'OK'){Complete-LinkReceive;$statusL.Text='اكتملت العملية — راجع السجل'}
+            else{throw 'لم يكتمل النقل'}
+        }catch{$statusL.Text='تعذرت العملية — راجع السجل';Write-LinkLog $_.Exception.Message}
+        finally{Clear-LinkSession;Set-LinkBusy $false}
+    })
+    $stopButton.Add_Click({if($stateL.Running){$stateL.Stopping=$true;$stateL.Job.Dispose();$statusL.Text='جاري الإيقاف'}else{$window.Close()}})
+    $window.Add_FormClosing({param($sender,$eventArgs) if($stateL.Running){$eventArgs.Cancel=$true;$stateL.Stopping=$true;$stateL.Job.Dispose()}})
+    Apply-DpiLayout $window
+    try{if($Preview){$window.CreateControl();if($window.Controls.Count -lt 15){throw 'Link form construction failed'}}else{[void]$window.ShowDialog($form)}}
+    finally{$poll.Dispose();$window.Dispose()}
+}
+
 $form=New-Object Windows.Forms.Form
 $form.Text='Morabaa 7 Updater | أداة تحديث المربع'
 $form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(720,625)
@@ -244,6 +905,17 @@ $header=New-Object Windows.Forms.Panel;$header.SetBounds(0,0,720,83);$header.Bac
 $mark=New-Object MorabaaUiDarkV3.RefreshIcon;$mark.SetBounds(24,18,48,48);$header.Controls.Add($mark)
 $h=New-Label $header 'Morabaa 7 Updater' 86 15 610 30 20 $true;$h.TextAlign='MiddleLeft'
 $sub=New-Label $header 'أداة تحديث برنامج المربع' 86 46 610 23 10;$sub.ForeColor=$muted;$sub.TextAlign='MiddleLeft'
+$h.Width=308;$sub.Width=310
+$setupMain=New-Button $header 'تجهيز الرئيسية' 397 10 144 30 $secondary
+$setupBranch=New-Button $header 'ربط فرعية' 550 10 146 30 $green
+$diagnoseLink=New-Button $header 'تشخيص وإصلاح الربط' 397 45 299 30 $secondary
+function Open-LinkMode([string]$kind){
+    if($state.Running){return}
+    try{Initialize-LinkType;Show-LinkWindow $kind}catch{[void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'الربط','OK','Error')}
+}
+$setupMain.Add_Click({Open-LinkMode 'Main'})
+$setupBranch.Add_Click({Open-LinkMode 'Branch'})
+$diagnoseLink.Add_Click({Open-LinkMode 'Check'})
 $modeLabel=New-Label $form 'نوع الحاسبة' 24 91 672 24 11 $true
 $mainRadio=New-Object MorabaaUiDarkV3.ModeCard;$mainRadio.SetBounds(24,119,328,100);$mainRadio.Title='رئيسية';$mainRadio.Subtitle='بكب وتحديث';$mainRadio.Server=$true;$mainRadio.AccessibleName='رئيسية';$form.Controls.Add($mainRadio);$mainRadio.Checked=$true
 $branchRadio=New-Object MorabaaUiDarkV3.ModeCard;$branchRadio.SetBounds(368,119,328,100);$branchRadio.Title='فرعية';$branchRadio.Subtitle='تحديث الملفات';$branchRadio.Server=$false;$branchRadio.AccessibleName='فرعية';$form.Controls.Add($branchRadio)
@@ -460,7 +1132,7 @@ $timer.Add_Tick({
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
             elseif($state.Context.VersionBlocked){$phaseLabel.Text='تم منع التحديث لحماية إصدار البرنامج'}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
-            $state.PS.Dispose();$state.PS=$null;$state.Running=$false
+            $state.PS.Dispose();$state.PS=$null;$state.Running=$false;$header.Enabled=$true
             $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
             if($ok){
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
@@ -486,7 +1158,7 @@ $start.Add_Click({
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
-        $state.Job=$ps.BeginInvoke();$state.Running=$true
+        $state.Job=$ps.BeginInvoke();$state.Running=$true;$header.Enabled=$false
         $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
     }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
@@ -495,7 +1167,7 @@ $close.Add_Click({$form.Close()})
 $form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Cancel=$true;[void][Windows.Forms.MessageBox]::Show('انتظر انتهاء التحديث أو استخدم إعادة المحاولة / الإلغاء عند ظهورها.','التحديث قيد التشغيل','OK','Warning')}})
 $form.Add_FormClosed({$timer.Stop();$timer.Dispose();$releaseTimer.Stop();$releaseTimer.Dispose();if($releaseState.PS){try{$releaseState.PS.Stop()}catch{};$releaseState.PS.Dispose()}})
 Apply-DpiLayout $form
-if($SmokeTest){
+if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Show-LinkWindow $m -Preview};
     $form.CreateControl()
     if($form.Controls.Count -lt 10 -or -not $mainRadio.Checked){throw 'Form construction failed'}
     $branchRadio.Checked=$true
