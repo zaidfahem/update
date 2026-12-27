@@ -916,9 +916,21 @@ function Open-LinkMode([string]$kind){
 $setupMain.Add_Click({Open-LinkMode 'Main'})
 $setupBranch.Add_Click({Open-LinkMode 'Branch'})
 $diagnoseLink.Add_Click({Open-LinkMode 'Check'})
-$modeLabel=New-Label $form 'نوع الحاسبة' 24 91 672 24 11 $true
+$modeLabel=New-Label $form 'نوع الحاسبة' 446 91 250 24 11 $true
 $mainRadio=New-Object MorabaaUiDarkV3.ModeCard;$mainRadio.SetBounds(24,119,328,100);$mainRadio.Title='رئيسية';$mainRadio.Subtitle='بكب وتحديث';$mainRadio.Server=$true;$mainRadio.AccessibleName='رئيسية';$form.Controls.Add($mainRadio);$mainRadio.Checked=$true
 $branchRadio=New-Object MorabaaUiDarkV3.ModeCard;$branchRadio.SetBounds(368,119,328,100);$branchRadio.Title='فرعية';$branchRadio.Subtitle='تحديث الملفات';$branchRadio.Server=$false;$branchRadio.AccessibleName='فرعية';$form.Controls.Add($branchRadio)
+$archiveOption=New-Object Windows.Forms.CheckBox
+$archiveOption.SetBounds(24,89,328,28)
+$archiveOption.Text='أرشفة مجلد البرنامج القديم قبل التحديث'
+$archiveOption.RightToLeft='Yes'
+$archiveOption.ForeColor=$ink
+$archiveOption.Font=$font
+$archiveOption.Checked=$false
+$form.Controls.Add($archiveOption)
+$mainRadio.Add_CheckedChanged({
+    if(-not $mainRadio.Checked){$archiveOption.Checked=$false}
+    $archiveOption.Enabled=$mainRadio.Checked
+})
 $pathLabel=New-Label $form 'مسار البرنامج' 475 227 221 23 10 $true
 $pathHint=New-Label $form 'شغّل برنامج المربع ثم اضغط اكتشاف المسار' 24 227 441 23 9;$pathHint.ForeColor=$muted;$pathHint.TextAlign='MiddleLeft'
 $pathPanel=New-Object MorabaaUiDarkV3.RoundPanel;$pathPanel.SetBounds(258,254,438,36);$pathPanel.BackColor=$surface;$form.Controls.Add($pathPanel)
@@ -1133,7 +1145,7 @@ $timer.Add_Tick({
             elseif($state.Context.VersionBlocked){$phaseLabel.Text='تم منع التحديث لحماية إصدار البرنامج'}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false;$header.Enabled=$true
-            $start.Enabled=$true;$close.Enabled=$true;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
+            $start.Enabled=$true;$close.Enabled=$true;$archiveOption.Enabled=$mainRadio.Checked;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
             if($ok){
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
                 $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
@@ -1153,13 +1165,13 @@ $start.Add_Click({
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($mainRadio.Checked){''}else{'0'}
     $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
-    $context=[hashtable]::Synchronized(@{Presets=$presets;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
+    $context=[hashtable]::Synchronized(@{Presets=$presets;ArchiveOldFolder=($mainRadio.Checked -and $archiveOption.Checked);SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
         $state.Job=$ps.BeginInvoke();$state.Running=$true;$header.Enabled=$false
-        $start.Enabled=$false;$close.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false
+        $start.Enabled=$false;$close.Enabled=$false;$archiveOption.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
     }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
@@ -1170,9 +1182,13 @@ Apply-DpiLayout $form
 if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Show-LinkWindow $m -Preview};
     $form.CreateControl()
     if($form.Controls.Count -lt 10 -or -not $mainRadio.Checked){throw 'Form construction failed'}
+    if($archiveOption.Checked -or !$archiveOption.Enabled){throw 'ZIP default must be off'}
+    $archiveOption.Checked=$true
     $branchRadio.Checked=$true
+    if($archiveOption.Checked -or $archiveOption.Enabled){throw 'Branch must never archive'}
     if($mainRadio.Checked -or -not $branchRadio.Checked){throw 'Branch selection failed'}
     $mainRadio.Checked=$true
+    if($archiveOption.Checked -or !$archiveOption.Enabled){throw 'ZIP must reset when switching modes'}
     if(-not $mainRadio.Checked -or $branchRadio.Checked){throw 'Main selection failed'}
     Set-DetectedMorabaaPath @('C:\Test Morabaa\Morabaa 7.exe')
     if($pathBox.Text -ne 'C:\Test Morabaa'){throw 'Path detection display failed'}
