@@ -1065,6 +1065,7 @@ if(-not $SmokeTest){$form.Add_Shown({Start-ReleaseRefresh})}
 $timer=New-Object Windows.Forms.Timer;$timer.Interval=180
 $phaseNames=@{
 'Find installation'=@(8,'اكتشاف مسار البرنامج')
+'Verify SQL server file'=@(14,'فحص ملف السيرفر وقاعدة المربع')
 'Choose PC type'=@(12,'تحديد نوع الحاسبة')
 'Create temporary workspace'=@(16,'تهيئة ملفات التحديث')
 'Download and verify update'=@(23,'تحميل التحديث والتحقق منه')
@@ -1106,8 +1107,58 @@ function Show-EngineMessage([string]$message,[Drawing.Color]$color=$white) {
         Add-Log $line $c
     }
 }
+function Show-MorabaaServerPicker([string[]]$Choices,[string]$FilePath,[switch]$Preview) {
+    $dialog=New-Object Windows.Forms.Form
+    $dialog.Text='المربع  |  اختيار سيرفر SQL'
+    $dialog.ClientSize=[Drawing.Size]::new(560,300)
+    $dialog.StartPosition='CenterParent';$dialog.FormBorderStyle='FixedDialog'
+    $dialog.BackColor=$canvas;$dialog.Font=$font;$dialog.MaximizeBox=$false;$dialog.MinimizeBox=$false
+    $title=New-Label $dialog 'ملف ServerName.txt فارغ' 20 10 520 35 14 $true
+    $title.ForeColor=[Drawing.Color]::Gold
+    $description=if($Choices.Count){'اختر السيرفر المحلي الصحيح. القائمة تعرض فقط السيرفرات التي تتوفر فيها قاعدة MorabaaDB.'}else{'لم نتمكن من تأكيد وجود قاعدة MorabaaDB متاحة على هذه الحاسبة. تأكد من تشغيل SQL وصلاحيات الدخول أو اكتب اسم السيرفر داخل الملف.'}
+    $null=New-Label $dialog $description 20 47 520 58 10
+    $combo=New-Object Windows.Forms.ComboBox
+    $combo.SetBounds(20,114,520,32);$combo.Font=$font;$combo.DropDownStyle='DropDownList'
+    $combo.BackColor=$surface;$combo.ForeColor=$ink;$combo.FlatStyle='Flat'
+    $dialog.Controls.Add($combo)
+    foreach($instanceName in $Choices){[void]$combo.Items.Add($instanceName)}
+    $combo.SelectedIndex=-1;$combo.Enabled=($Choices.Count -gt 0)
+    $null=New-Label $dialog 'مسار الملف' 20 155 520 22 9
+    $location=New-Object Windows.Forms.TextBox;$location.SetBounds(20,181,520,28)
+    $location.ReadOnly=$true;$location.Text=$FilePath;$location.Font=$font
+    $location.BackColor=$surface;$location.ForeColor=$ink;$location.BorderStyle='FixedSingle'
+    $dialog.Controls.Add($location)
+    $saveChoice=New-Button $dialog 'حفظ ومتابعة' 370 239 170 41 $green
+    $reloadChoice=New-Button $dialog 'إعادة الفحص' 195 239 165 41 $secondary
+    $cancelChoice=New-Button $dialog 'إلغاء' 20 239 165 41 $secondary
+    $saveChoice.Enabled=$false
+    $combo.Add_SelectedIndexChanged({$saveChoice.Enabled=($combo.SelectedIndex -ge 0)})
+    $saveChoice.DialogResult='OK';$reloadChoice.DialogResult='Retry';$cancelChoice.DialogResult='Cancel'
+    $dialog.CancelButton=$cancelChoice
+    Apply-DpiLayout $dialog
+    try{
+        if($Preview){
+            if($combo.Items.Count -ne $Choices.Count -or $saveChoice.Enabled){throw 'Unexpected automatic SQL selection'}
+            if($Choices.Count){$combo.SelectedIndex=$Choices.Count-1;if(!$saveChoice.Enabled){throw 'SQL selection failed'}}
+            return
+        }
+        $result=$dialog.ShowDialog($form)
+        if($result -eq 'OK' -and $combo.SelectedIndex -ge 0){return [string]($combo.SelectedIndex+1)}
+        if($result -eq 'Retry'){return 'R'}
+        return '0'
+    }finally{$dialog.Dispose()}
+}
+
+
 function Handle-Request($request) {
     $msg=[string]$request.Message
+    if($msg -eq 'ChooseLocalMorabaa'){
+        $request.Value='0'
+        try{$request.Value=Show-MorabaaServerPicker $request.Choices $request.FilePath}
+        catch{Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
+        finally{$request.Signal.Set()}
+        return
+    }
     if($request.Secure){
         $value=New-InputDialog 'SQL' 'تعذر الحصول على كلمة مرور SQL تلقائياً. أدخلها يدوياً.' $true
         if($null -eq $value){$value=New-Object Security.SecureString}
@@ -1207,6 +1258,8 @@ $form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Ca
 $form.Add_FormClosed({$timer.Stop();$timer.Dispose();$releaseTimer.Stop();$releaseTimer.Dispose();if($releaseState.PS){try{$releaseState.PS.Stop()}catch{};$releaseState.PS.Dispose()}})
 Apply-DpiLayout $form
 if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Show-LinkWindow $m -Preview};
+    Show-MorabaaServerPicker @() 'C:\Test\ServerName.txt' -Preview
+    Show-MorabaaServerPicker @('TEST\SQL19','TEST\SQL14') 'C:\Test\ServerName.txt' -Preview
     $form.CreateControl()
     if($form.Controls.Count -lt 10 -or -not $mainRadio.Checked){throw 'Form construction failed'}
     if($archiveOption.Checked -or !$archiveOption.Enabled){throw 'ZIP default must be off'}
