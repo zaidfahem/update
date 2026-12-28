@@ -130,7 +130,7 @@ function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optiona
             return & $Action
         }
         catch {
-            if ($_.Exception.Data.Contains('RollbackIncomplete') -or $_.Exception.Data.Contains('VersionBlocked')) { throw }
+            if ($_.Exception.Data.Contains('ServerChoiceCancelled') -or $_.Exception.Data.Contains('RollbackIncomplete') -or $_.Exception.Data.Contains('VersionBlocked')) { throw }
             Write-Warning "$Name failed: $($_.Exception.Message)"
             $prompt = if ($Optional) { 'Enter = retry this step, 0 = skip this step' } else { 'Enter = retry this step, 0 = cancel update' }
             if ($UiContext -and $_.Exception.Data.Contains('EmptyServerFile')) {
@@ -378,6 +378,132 @@ function Get-MorabaaServer([string]$InstallRoot) {
     }
     return $name
 }
+function Get-MorabaaLocalInstances {
+    $services = @(Get-Service -Name 'MSSQL*' -ErrorAction Stop)
+    foreach ($svc in $services) {
+        if ($svc.Status -ne 'Running') { continue }
+        if ($svc.Name -ieq 'MSSQLSERVER') { $env:COMPUTERNAME }
+        elseif ($svc.Name -match '^MSSQL\$([a-zA-Z0-9_$-]{1,16})$') { $env:COMPUTERNAME + '\' + $Matches[1] }
+    }
+}
+function Test-MorabaaDatabase([string]$Server,[Security.SecureString]$Password) {
+    $parts=$Server.Split('\')
+    if($parts[0] -ine $env:COMPUTERNAME -or $parts.Count -gt 2){throw 'Expected local SQL service'}
+    $instance=''
+    if($parts.Count -eq 2){
+        $instance=$parts[1]
+        if($instance -notmatch '^[a-zA-Z0-9_$-]{1,16}$'){throw 'Invalid SQL instance'}
+    }
+    $builder=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $builder['Data Source']='lpc:' + $Server
+    $builder['Initial Catalog']='master'
+    $builder['Connect Timeout']=4
+    $builder['Pooling']=$false
+    $builder['Application Name']='MorabaaLocalPicker'
+    $builder['Encrypt']=$true
+    $builder['TrustServerCertificate']=$true
+    if($Password){
+        $Password.MakeReadOnly()
+        $credential=[System.Data.SqlClient.SqlCredential]::new('sa',$Password)
+        $connection=[System.Data.SqlClient.SqlConnection]::new($builder.ConnectionString,$credential)
+    }else{
+        $builder['Integrated Security']=$true
+        $connection=[System.Data.SqlClient.SqlConnection]::new($builder.ConnectionString)
+    }
+    try{
+        $connection.Open()
+        $cmd=$connection.CreateCommand()
+        try{
+            $cmd.CommandTimeout=4
+            $cmd.CommandText=@'
+SELECT CASE
+ WHEN UPPER(CONVERT(nvarchar(128),SERVERPROPERTY('MachineName'))) <> UPPER(@pc)
+ OR UPPER(COALESCE(CONVERT(nvarchar(128),SERVERPROPERTY('InstanceName')),N'')) <> UPPER(@instance) THEN 0
+ WHEN EXISTS (SELECT 1 FROM sys.databases WHERE name=@db AND database_id>4 AND state_desc='ONLINE'
+ AND source_database_id IS NULL AND HAS_DBACCESS(name)=1) THEN 1
+ WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE')=1 AND DB_ID(@db) IS NULL THEN 0
+ ELSE -1 END
+'@
+            $cmd.Parameters.Add('@pc',[Data.SqlDbType]::NVarChar,128).Value=$env:COMPUTERNAME
+            $cmd.Parameters.Add('@instance',[Data.SqlDbType]::NVarChar,128).Value=$instance
+            $cmd.Parameters.Add('@db',[Data.SqlDbType]::NVarChar,128).Value='MorabaaDB'
+            return [int]$cmd.ExecuteScalar()
+        }finally{$cmd.Dispose()}
+    }catch{return -1}finally{$connection.Dispose()}
+}
+function Get-VerifiedMorabaaChoices([string]$OnlyServer='') {
+    Add-Type -AssemblyName System.Data
+    $localInstances=@(Get-MorabaaLocalInstances | Sort-Object -Unique)
+    foreach($server in $localInstances){
+        if($OnlyServer -and $OnlyServer -ine $server){continue}
+        Write-Host "Checking local SQL service: $server" -ForegroundColor Cyan
+        $result=Test-MorabaaDatabase $server $null
+        if($result -eq -1){
+            $secret=Get-LaunchSqlPassword
+            if(!$secret){$secret=Get-LocalSqlPassword $server}
+            if($secret){
+                try{$result=Test-MorabaaDatabase $server $secret}finally{$secret.Dispose()}
+            }
+        }
+        if($result -eq 1){$server}
+        elseif($result -eq -1){Write-Warning "Could not verify MorabaaDB on $server. Check local SQL access and service settings."}
+    }
+}
+function Read-MorabaaChoice([string[]]$Choices,[string]$FilePath){
+    if($UiContext){
+        $request=[hashtable]::Synchronized(@{Message='ChooseLocalMorabaa';Secure=$false;Choices=$Choices;FilePath=$FilePath;Value=$null;Signal=[Threading.ManualResetEventSlim]::new($false)})
+        $UiContext.Requests.Enqueue($request)
+        try{$request.Signal.Wait();return [string]$request.Value}finally{$request.Signal.Dispose()}
+    }
+    Write-Host "ServerName.txt is empty: $FilePath" -ForegroundColor Yellow
+    if(!$Choices.Count){Write-Warning 'No accessible local MorabaaDB was verified. Check SQL services or edit ServerName.txt manually.'}
+    for($i=0;$i -lt $Choices.Count;$i++){Write-Host "$($i+1). $($Choices[$i])   MorabaaDB"}
+    return (Read-Host 'Choose a verified server number, R to rescan/reload the file, or 0 to cancel')
+}
+function Save-MorabaaChoice([string]$FilePath,[string]$Server){
+    $original=Get-Item -LiteralPath $FilePath -Force
+    if($original.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Refusing linked ServerName.txt'}
+    if(![string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($FilePath))){throw 'ServerName.txt changed. Retry to read the updated file.'}
+    $suffix=[guid]::NewGuid().ToString('N')
+    $temp=$FilePath+'.'+$suffix+'.tmp'
+    $copy=$FilePath+'.'+$suffix+'.bak'
+    try{
+        [IO.File]::WriteAllText($temp,$Server,[Text.UTF8Encoding]::new($false))
+        [IO.File]::Replace($temp,$FilePath,$copy)
+        Write-Host "ServerName.txt saved. Previous file: $copy" -ForegroundColor Green
+    }finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
+}
+function Resolve-MorabaaServerFile([string]$Root,[string]$Mode){
+    while($true){
+        try{[void](Get-MorabaaServer $Root);return}
+        catch{
+            if($Mode -ne 'MAIN' -or !$_.Exception.Data.Contains('EmptyServerFile')){throw}
+            $file=[string]$_.Exception.Data['EmptyServerFile']
+        }
+        Write-Host 'ServerName.txt is empty. Checking local databases...' -ForegroundColor Yellow
+        $choices=@(Get-VerifiedMorabaaChoices)
+        $answer=Read-MorabaaChoice $choices $file
+        if($answer -eq 'R'){continue}
+        if($answer -eq '0' -or [string]::IsNullOrWhiteSpace($answer)){
+            $cancel=[OperationCanceledException]::new('Server selection cancelled. No files updated.')
+            $cancel.Data['ServerChoiceCancelled']=$true
+            throw $cancel
+        }
+        $index=0
+        if(![int]::TryParse($answer,[ref]$index) -or $index -lt 1 -or $index -gt $choices.Count){continue}
+        $chosen=$choices[$index-1]
+        if($chosen -notin @(Get-VerifiedMorabaaChoices -OnlyServer $chosen)){
+            Write-Warning 'The selected database is no longer available. Refreshing the list.'
+            continue
+        }
+        Save-MorabaaChoice $file $chosen
+        if((Get-MorabaaServer $Root) -ne $chosen){throw 'ServerName.txt verification failed'}
+        Write-Host "Selected SQL Server: $chosen | MorabaaDB" -ForegroundColor Green
+        return
+    }
+}
+
+
 function Get-MorabaaVersion([string]$ExePath) {
     try {
         $info = (Get-Item -LiteralPath $ExePath -Force).VersionInfo
@@ -933,7 +1059,7 @@ try {
         $candidateRoot -ieq $env:APPDATA -or (Test-Within $PSScriptRoot $candidateRoot)) {
         throw 'Unsafe install folder, or updater is inside the app folder. Move updater outside it.'
     }
-    $null = Get-MorabaaServer $candidateRoot
+
         [pscustomobject]@{ Exe=$candidateExe; Root=$candidateRoot }
 
     }
@@ -956,6 +1082,7 @@ try {
         $selectedMode
     }
 
+    Invoke-UpdateStep 'Verify SQL server file' { Resolve-MorabaaServerFile $root $mode }
     $work = Invoke-UpdateStep 'Create temporary workspace' {
         $folder = Join-Path ([IO.Path]::GetTempPath()) ('AccountingUpdate_' + [Guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $folder
