@@ -449,6 +449,7 @@ function Get-LinkSql($folder) {
     $item=Get-Item -LiteralPath $config -Force
     if($item.Length -gt 1024 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid ServerName.txt'}
     $value=[IO.File]::ReadAllText($config).Trim()
+    if([string]::IsNullOrWhiteSpace($value)){throw "ملف ServerName.txt فارغ. اكتب اسم سيرفر SQL الصحيح واحفظ الملف ثم أعد المحاولة. $config"}
     if($value -notmatch '^(?:tcp:)?(?<machine>[a-zA-Z0-9._-]+|\(local\))(?:\\(?<instance>[a-zA-Z0-9_$-]+))?(?:,(?<port>[0-9]{1,5}))?$'){throw 'راجع محتوى ServerName.txt'}
     [pscustomobject]@{Name=$value;Machine=$Matches.machine;Instance=$Matches.instance;Port=[int]$Matches.port}
 }
@@ -1110,6 +1111,11 @@ function Handle-Request($request) {
     if($request.Secure){
         $value=New-InputDialog 'SQL' 'تعذر الحصول على كلمة مرور SQL تلقائياً. أدخلها يدوياً.' $true
         if($null -eq $value){$value=New-Object Security.SecureString}
+    } elseif($msg.StartsWith('EmptyServerFile|')){
+        $filePath=$msg.Substring('EmptyServerFile|'.Length)
+        $notice="ملف ServerName.txt فارغ.`r`n`r`n$filePath`r`n`r`nاكتب اسم سيرفر SQL الصحيح داخل الملف واحفظه، ثم اضغط نعم لإعادة الفحص أو لا لإلغاء التحديث."
+        $answer=[Windows.Forms.MessageBox]::Show($form,$notice,'ملف السيرفر فارغ','YesNo','Warning')
+        $value=if($answer -eq 'Yes'){''}else{'0'}
     } elseif($msg -match '^Enter = retry this step'){
         $action=if($msg -match 'skip'){'تخطي'}else{'إلغاء التحديث'}
         $answer=[Windows.Forms.MessageBox]::Show("تعذر إكمال الخطوة. اضغط نعم لإعادة المحاولة، لا من أجل $action.",'إعادة المحاولة','YesNo','Warning')
