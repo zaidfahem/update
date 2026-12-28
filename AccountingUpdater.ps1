@@ -133,6 +133,14 @@ function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optiona
             if ($_.Exception.Data.Contains('RollbackIncomplete') -or $_.Exception.Data.Contains('VersionBlocked')) { throw }
             Write-Warning "$Name failed: $($_.Exception.Message)"
             $prompt = if ($Optional) { 'Enter = retry this step, 0 = skip this step' } else { 'Enter = retry this step, 0 = cancel update' }
+            if ($UiContext -and $_.Exception.Data.Contains('EmptyServerFile')) {
+                $emptyFile = [string]$_.Exception.Data['EmptyServerFile']
+                if ($Name -eq 'Find installation') {
+                    $UiContext.InstallPath = [IO.Path]::GetDirectoryName($emptyFile)
+                    $UiContext.ManualPath = $true
+                }
+                $prompt = 'EmptyServerFile|' + $emptyFile
+            }
             do { $choice = (Read-UpdaterInput $prompt).Trim() } while ($choice -ne '' -and $choice -ne '0')
             if ($choice -eq '0') {
                 if ($Optional) { Write-Warning "$Name skipped by operator."; return }
@@ -358,8 +366,14 @@ function Get-MorabaaServer([string]$InstallRoot) {
     if ((Get-Item -LiteralPath $config -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw 'ServerName.txt is a reparse point.'
     }
-    $name = (Get-Content -LiteralPath $config -Raw).Trim()
-    if ([string]::IsNullOrWhiteSpace($name) -or $name -match '[\r\n;=]' -or $name.Length -gt 255) {
+    $name = Get-Content -LiteralPath $config -Raw
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        $problem = [IO.InvalidDataException]::new("ServerName.txt is empty. Enter the SQL Server name, save the file, then retry. File: $config")
+        $problem.Data['EmptyServerFile'] = $config
+        throw $problem
+    }
+    $name = $name.Trim()
+    if ($name -match '[\r\n;=]' -or $name.Length -gt 255) {
         throw 'ServerName.txt must contain only the SQL Server name on a single line.'
     }
     return $name
