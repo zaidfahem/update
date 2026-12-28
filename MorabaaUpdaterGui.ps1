@@ -1130,6 +1130,22 @@ function Drain-Engine {
     while($state.WarnIndex -lt $streams.Warning.Count){$record=$streams.Warning[$state.WarnIndex];$state.WarnIndex++;Show-EngineMessage ([string]$record.Message) ([Drawing.Color]::Gold)}
     while($state.ErrorIndex -lt $streams.Error.Count){$record=$streams.Error[$state.ErrorIndex];$state.ErrorIndex++;Show-EngineMessage ([string]$record) ([Drawing.Color]::LightCoral)}
 }
+function Set-MorabaaUpdateBusy([bool]$busy,[bool]$isMain,[bool]$archive){
+    # Disabling the focused button transfers focus to a radio. Lock both before that happens.
+    $mainRadio.AutoCheck=$false
+    $branchRadio.AutoCheck=$false
+    foreach($control in @($mainRadio,$branchRadio,$header,$start,$close,$pathBox,$browse,$detect,$tagBox,$refreshReleases)){
+        $control.Enabled=(-not $busy)
+    }
+    $mainRadio.Checked=$isMain
+    $branchRadio.Checked=(-not $isMain)
+    $archiveOption.Checked=($isMain -and $archive)
+    $archiveOption.Enabled=($isMain -and !$busy)
+    if(!$busy){
+        $mainRadio.AutoCheck=$true
+        $branchRadio.AutoCheck=$true
+    }
+}
 $timer.Add_Tick({
     $timer.Stop()
     try {
@@ -1144,8 +1160,8 @@ $timer.Add_Tick({
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
             elseif($state.Context.VersionBlocked){$phaseLabel.Text='تم منع التحديث لحماية إصدار البرنامج'}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
-            $state.PS.Dispose();$state.PS=$null;$state.Running=$false;$header.Enabled=$true
-            $start.Enabled=$true;$close.Enabled=$true;$archiveOption.Enabled=$mainRadio.Checked;$mainRadio.Enabled=$true;$branchRadio.Enabled=$true;$pathBox.Enabled=$true;$browse.Enabled=$true;$detect.Enabled=$true;$tagBox.Enabled=$true;$refreshReleases.Enabled=$true
+            $state.PS.Dispose();$state.PS=$null;$state.Running=$false
+            Set-MorabaaUpdateBusy $false $state.Context.MainSelected $state.Context.ArchiveOldFolder
             if($ok){
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
                 $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
@@ -1159,21 +1175,26 @@ $timer.Add_Tick({
 })
 $start.Add_Click({
     if($state.Running -or $releaseState.Running){return}
-    $answer=[Windows.Forms.MessageBox]::Show('هل تم حفظ العمل وإغلاق البرنامج في كل الفرعيات المرتبطة؟','تأكيد بدء التحديث','YesNo','Question')
+    if($mainRadio.Checked -eq $branchRadio.Checked){return}
+    $isMain=$mainRadio.Checked
+    $archiveRequested=($isMain -and $archiveOption.Checked)
+    $selectedType=if($isMain){'رئيسية — بكب SQL وتحديث الملفات'}else{'فرعية — تحديث الملفات فقط'}
+    $answer=[Windows.Forms.MessageBox]::Show($form,($selectedType+[Environment]::NewLine+'هل تم حفظ العمل وإغلاق البرنامج في كل الفرعيات المرتبطة؟'),'تأكيد بدء التحديث','YesNo','Question')
     if($answer -ne 'Yes'){return}
     $log.Clear();$phaseBar.Value=0;$downloadBar.Value=0;$downloadLabel.Text='التحميل: —';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'
     $presets=@{}
-    $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($mainRadio.Checked){''}else{'0'}
+    $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($isMain){''}else{'0'}
     $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
-    $context=[hashtable]::Synchronized(@{Presets=$presets;ArchiveOldFolder=($mainRadio.Checked -and $archiveOption.Checked);SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
+    $context=[hashtable]::Synchronized(@{Presets=$presets;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
         $state.PS=$ps;$state.Context=$context;$state.InfoIndex=0;$state.WarnIndex=0;$state.ErrorIndex=0
-        $state.Job=$ps.BeginInvoke();$state.Running=$true;$header.Enabled=$false
-        $start.Enabled=$false;$close.Enabled=$false;$archiveOption.Enabled=$false;$mainRadio.Enabled=$false;$branchRadio.Enabled=$false;$pathBox.Enabled=$false;$browse.Enabled=$false;$detect.Enabled=$false;$tagBox.Enabled=$false;$refreshReleases.Enabled=$false
+        Set-MorabaaUpdateBusy $true $isMain $archiveRequested
+        $state.Job=$ps.BeginInvoke();$state.Running=$true
+
         $phaseLabel.Text='جاري بدء التحديث...';$timer.Start()
-    }catch{$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
+    }catch{$state.Running=$false;Set-MorabaaUpdateBusy $false $isMain $archiveRequested;$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
 $close.Add_Click({$form.Close()})
 $form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Cancel=$true;[void][Windows.Forms.MessageBox]::Show('انتظر انتهاء التحديث أو استخدم إعادة المحاولة / الإلغاء عند ظهورها.','التحديث قيد التشغيل','OK','Warning')}})
@@ -1197,6 +1218,21 @@ if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Sho
     Set-DetectedMorabaaPath @('C:\Test Morabaa\Morabaa 7.exe','D:\Other\Morabaa 7.exe')
     if($pathBox.Text -ne 'C:\Test Morabaa'){throw 'Multiple discovery overwrote the path'}
     $pathBox.Clear();$pathHint.Text='شغّل برنامج المربع ثم اضغط اكتشاف المسار';$pathHint.ForeColor=$muted
+    $form.ShowInTaskbar=$false;$form.Opacity=0;$form.Show()
+    [Windows.Forms.Application]::DoEvents()
+    foreach($choice in @('MAIN-ZIP','BRANCH','MAIN')){
+        $primary=$choice -ne 'BRANCH'
+        $zipRequested=$choice -eq 'MAIN-ZIP'
+        if($primary){$mainRadio.Checked=$true}else{$branchRadio.Checked=$true}
+        $archiveOption.Checked=$zipRequested
+        $form.ActiveControl=$start
+        foreach($busy in @($true,$false)){
+            Set-MorabaaUpdateBusy $busy $primary $zipRequested
+            [Windows.Forms.Application]::DoEvents()
+            if($mainRadio.Checked -ne $primary -or $branchRadio.Checked -eq $primary -or $archiveOption.Checked -ne $zipRequested -or $mainRadio.Enabled -eq $busy -or $branchRadio.Enabled -eq $busy -or $archiveOption.Enabled -ne ($primary -and !$busy)){throw "Selection changed: $choice, busy=$busy"}
+        }
+        Write-Output "Selection stable: $choice"
+    }
     Set-ReleaseChoices @('684.5','684.4')
     if($tagBox.Items.Count -ne 3 -or $tagBox.SelectedIndex -ne 0){throw 'Release dropdown failed'}
     $tagBox.SelectedIndex=2
