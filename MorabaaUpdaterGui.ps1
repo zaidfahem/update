@@ -1191,7 +1191,7 @@ function Set-MorabaaUpdateBusy([bool]$busy,[bool]$isMain,[bool]$archive){
     # Disabling the focused button transfers focus to a radio. Lock both before that happens.
     $mainRadio.AutoCheck=$false
     $branchRadio.AutoCheck=$false
-    foreach($control in @($mainRadio,$branchRadio,$header,$start,$close,$pathBox,$browse,$detect,$tagBox,$refreshReleases)){
+    foreach($control in @($mainRadio,$branchRadio,$setupMain,$setupBranch,$diagnoseLink,$start,$close,$pathBox,$browse,$detect,$tagBox,$refreshReleases)){
         $control.Enabled=(-not $busy)
     }
     $mainRadio.Checked=$isMain
@@ -1288,6 +1288,7 @@ if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Sho
         foreach($busy in @($true,$false)){
             Set-MorabaaUpdateBusy $busy $primary $zipRequested
             [Windows.Forms.Application]::DoEvents()
+            if(!$header.Enabled -or !$h.Enabled -or !$sub.Enabled -or $setupMain.Enabled -eq $busy -or $setupBranch.Enabled -eq $busy -or $diagnoseLink.Enabled -eq $busy){throw "Header state failed"}
             if($mainRadio.Checked -ne $primary -or $branchRadio.Checked -eq $primary -or $archiveOption.Checked -ne $zipRequested -or $mainRadio.Enabled -eq $busy -or $branchRadio.Enabled -eq $busy -or $archiveOption.Enabled -ne ($primary -and !$busy)){throw "Selection changed: $choice, busy=$busy"}
         }
         Write-Output "Selection stable: $choice"
