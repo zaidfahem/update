@@ -1017,6 +1017,9 @@ $logPanel.Controls.Add($log)
 $start=New-Button $form 'بدء التحديث' 144 573 552 42
 $start.Font=New-Object Drawing.Font('Segoe UI',11,[Drawing.FontStyle]::Bold)
 $close=New-Button $form 'إغلاق' 24 573 108 42 $secondary
+$stopUpdate=New-Button $form 'إيقاف العملية' 144 573 552 42 ([Drawing.Color]::FromArgb(183,43,54))
+$stopUpdate.Font=$start.Font
+$stopUpdate.Visible=$false
 $state=@{Running=$false;PS=$null;Job=$null;Context=$null;InfoIndex=0;WarnIndex=0;ErrorIndex=0}
 $releaseState=@{Running=$false;PS=$null;Job=$null}
 $releaseTimer=New-Object Windows.Forms.Timer;$releaseTimer.Interval=200
@@ -1198,23 +1201,56 @@ function Set-MorabaaUpdateBusy([bool]$busy,[bool]$isMain,[bool]$archive){
     $branchRadio.Checked=(-not $isMain)
     $archiveOption.Checked=($isMain -and $archive)
     $archiveOption.Enabled=($isMain -and !$busy)
+    $start.Visible=!$busy
+    $stopUpdate.Enabled=$busy
+    $stopUpdate.Text='إيقاف العملية'
+    $stopUpdate.Visible=$busy
+    if($busy){$stopUpdate.BringToFront()}
     if(!$busy){
         $mainRadio.AutoCheck=$true
         $branchRadio.AutoCheck=$true
     }
 }
+function Request-UpdateStop($ctx) {
+    [Threading.Monitor]::Enter($ctx.SyncRoot)
+    try {
+        if($ctx.Committed -or $ctx.StopRequested -or $null -ne $ctx.Result){return $false}
+        $ctx.StopRequested=$true
+        return $true
+    } finally { [Threading.Monitor]::Exit($ctx.SyncRoot) }
+}
+$stopUpdate.Add_Click({
+    if(!$state.Running -or $state.Job.IsCompleted){return}
+    $timer.Stop()
+    try {
+        $answer=[Windows.Forms.MessageBox]::Show($form,'تريد توقف التحديث؟ إذا بدأ استبدال الملفات، راح ترجع الملفات السابقة. انتظر انتهاء الإيقاف قبل فتح البرنامج.','تأكيد إيقاف العملية','YesNo','Warning','Button2')
+        if($answer -eq 'Yes' -and (Request-UpdateStop $state.Context)){
+            $stopUpdate.Enabled=$false
+            $stopUpdate.Text='جارٍ الإيقاف...'
+            $phaseLabel.Text='بانتظار إيقاف العملية بأمان'
+            Add-Log 'تم طلب الإيقاف. انتظر اكتمال الخطوة الجارية أو استرجاع الملفات.' ([Drawing.Color]::Gold)
+        }
+    } finally { if($state.Running){$timer.Start()} }
+})
 $timer.Add_Tick({
     $timer.Stop()
     try {
         if(-not $state.Running){return}
         Drain-Engine
         $request=$null
-        while($state.Context.Requests.TryDequeue([ref]$request)){Handle-Request $request;$request=$null}
+        while($state.Context.Requests.TryDequeue([ref]$request)){
+            if($state.Context.StopRequested){$request.Value='0';$request.Signal.Set()}else{Handle-Request $request}
+            $request=$null
+        }
+        if($state.Context.Committed){$stopUpdate.Enabled=$false;$stopUpdate.Text='جارٍ إنهاء التحديث...'}
+        elseif($state.Context.StopRequested){$phaseLabel.Text='بانتظار إيقاف العملية بأمان'}
         if($state.Job.IsCompleted){
             try{$null=$state.PS.EndInvoke($state.Job)}catch{Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
             Drain-Engine
             $ok=($state.Context.Result -eq $true)
             if($ok){$phaseLabel.Text='اكتمل التحديث — تأكد من فتح البرنامج';$phaseBar.Value=100}
+            elseif($state.Context.RecoveryError){$phaseLabel.Text='تعذّر استرجاع الملفات بالكامل. لا تفتح البرنامج'}
+            elseif($state.Context.Stopped){$phaseLabel.Text='تم إيقاف التحديث';$phaseBar.Value=0}
             elseif($state.Context.VersionBlocked){$phaseLabel.Text='تم منع التحديث لحماية إصدار البرنامج'}
             else{$phaseLabel.Text='التحديث لم يكتمل — راجع سجل الأخطاء'}
             $state.PS.Dispose();$state.PS=$null;$state.Running=$false
@@ -1223,6 +1259,10 @@ $timer.Add_Tick({
                 $msg=if($state.Context.ArchiveWarning){'اكتمل التحديث، لكن تعذر ضغط فولدر البرنامج القديم. راجع السجل. تم تنفيذ بكب SQL ونسخة الاسترجاع الوقائية.'}else{'اكتملت عملية التحديث بنجاح. تأكد من فتح برنامج المربع بصورة صحيحة.'}
                 $icon=if($state.Context.ArchiveWarning){'Warning'}else{'Information'}
                 [void][Windows.Forms.MessageBox]::Show($form,$msg,'اكتمل التحديث','OK',$icon)
+            }elseif($state.Context.RecoveryError){
+                [void][Windows.Forms.MessageBox]::Show($form,$state.Context.RecoveryError,'لا تفتح البرنامج. الاسترجاع غير مكتمل','OK','Error')
+            }elseif($state.Context.Stopped){
+                [void][Windows.Forms.MessageBox]::Show($form,'تم إيقاف التحديث. إذا كان البرنامج مغلقاً، يمكنك فتحه يدوياً.','تم إيقاف العملية','OK','Information')
             }elseif($state.Context.VersionBlocked){
                 [void][Windows.Forms.MessageBox]::Show($form,('لا يمكن تثبيت إصدار أقدم من الموجود، أو تعذر التحقق من الإصدار.'+[Environment]::NewLine+$state.Context.VersionBlocked),'تم منع التحديث','OK','Warning')
             }
@@ -1242,7 +1282,7 @@ $start.Add_Click({
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($isMain){''}else{'0'}
     $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
-    $context=[hashtable]::Synchronized(@{Presets=$presets;WorkSaved=$true;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
+    $context=[hashtable]::Synchronized(@{Presets=$presets;StopRequested=$false;Stopped=$false;Committed=$false;RecoveryError=$null;WorkSaved=$true;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
@@ -1254,7 +1294,7 @@ $start.Add_Click({
     }catch{$state.Running=$false;Set-MorabaaUpdateBusy $false $isMain $archiveRequested;$ps.Dispose();Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
 })
 $close.Add_Click({$form.Close()})
-$form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Cancel=$true;[void][Windows.Forms.MessageBox]::Show('انتظر انتهاء التحديث أو استخدم إعادة المحاولة / الإلغاء عند ظهورها.','التحديث قيد التشغيل','OK','Warning')}})
+$form.Add_FormClosing({param($sender,$eventArgs)if($state.Running){$eventArgs.Cancel=$true;[void][Windows.Forms.MessageBox]::Show('استخدم زر إيقاف العملية إذا كان متاحاً، أو انتظر اكتمال التحديث.','التحديث قيد التشغيل','OK','Warning')}})
 $form.Add_FormClosed({$timer.Stop();$timer.Dispose();$releaseTimer.Stop();$releaseTimer.Dispose();if($releaseState.PS){try{$releaseState.PS.Stop()}catch{};$releaseState.PS.Dispose()}})
 Apply-DpiLayout $form
 if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Show-LinkWindow $m -Preview};
@@ -1288,11 +1328,16 @@ if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Sho
         foreach($busy in @($true,$false)){
             Set-MorabaaUpdateBusy $busy $primary $zipRequested
             [Windows.Forms.Application]::DoEvents()
+            if($stopUpdate.Enabled -ne $busy){throw 'Stop control state failed'}
             if(!$header.Enabled -or !$h.Enabled -or !$sub.Enabled -or $setupMain.Enabled -eq $busy -or $setupBranch.Enabled -eq $busy -or $diagnoseLink.Enabled -eq $busy){throw "Header state failed"}
             if($mainRadio.Checked -ne $primary -or $branchRadio.Checked -eq $primary -or $archiveOption.Checked -ne $zipRequested -or $mainRadio.Enabled -eq $busy -or $branchRadio.Enabled -eq $busy -or $archiveOption.Enabled -ne ($primary -and !$busy)){throw "Selection changed: $choice, busy=$busy"}
         }
         Write-Output "Selection stable: $choice"
     }
+    $probe=[hashtable]::Synchronized(@{StopRequested=$false;Committed=$false;Result=$null})
+    if(!(Request-UpdateStop $probe) -or !$probe.StopRequested -or (Request-UpdateStop $probe)){throw 'Stop request failed'}
+    $probe.StopRequested=$false;$probe.Committed=$true
+    if(Request-UpdateStop $probe){throw 'Late stop accepted'}
     Set-ReleaseChoices @('684.5','684.4')
     if($tagBox.Items.Count -ne 3 -or $tagBox.SelectedIndex -ne 0){throw 'Release dropdown failed'}
     $tagBox.SelectedIndex=2
