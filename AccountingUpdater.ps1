@@ -6,12 +6,21 @@ param([hashtable]$UiContext, [switch]$ArchiveOldFolder)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Test-StopUpdate {
+    if ($UiContext -and $UiContext['StopRequested']) {
+        $err = [OperationCanceledException]::new('Stopped by operator.')
+        $err.Data['OperatorStop']=$true
+        throw $err
+    }
+}
+
 # Optional graphical front end uses the same engine. Console prompts stay available.
 function Read-UpdaterInput([string]$Message, [switch]$AsSecureString) {
     if (-not $UiContext) {
         if ($AsSecureString) { return (Read-Host $Message -AsSecureString) }
         return (Read-Host $Message)
     }
+    Test-StopUpdate
     if ($Message -eq 'Press Enter to exit') { return '' }
     if ($UiContext.Presets.ContainsKey($Message)) {
         $answer = $UiContext.Presets[$Message]
@@ -20,18 +29,41 @@ function Read-UpdaterInput([string]$Message, [switch]$AsSecureString) {
     }
     $request = [hashtable]::Synchronized(@{ Message=$Message; Secure=[bool]$AsSecureString; Value=$null; Signal=(New-Object System.Threading.ManualResetEventSlim($false)) })
     $UiContext.Requests.Enqueue($request)
-    try { $request.Signal.Wait(); return $request.Value } finally { $request.Signal.Dispose() }
+    try { $request.Signal.Wait(); Test-StopUpdate; return $request.Value } finally { $request.Signal.Dispose() }
 }
 function Invoke-UpdaterCurl([string]$Executable, [string[]]$Arguments) {
     if (-not $UiContext) {
         & $Executable @Arguments
         return $LASTEXITCODE
     }
-    # Windows PowerShell 5.1 treats redirected native stderr as ErrorRecords.
-    # Capture curl progress without turning every progress line into a fatal error.
-    $ErrorActionPreference = 'Continue'
-    & $Executable @Arguments 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-    return $LASTEXITCODE
+    Test-StopUpdate
+    $child = New-Object Diagnostics.Process
+    $child.StartInfo.FileName = $Executable
+    $child.StartInfo.UseShellExecute = $false
+    $child.StartInfo.CreateNoWindow = $true
+    $child.StartInfo.RedirectStandardError = $true
+    $child.StartInfo.Arguments = ($Arguments | ForEach-Object {
+        if ($_.Contains('"') -or $_.EndsWith('\')) { throw 'Invalid download argument.' }
+        '"' + $_ + '"'
+    }) -join ' '
+    $started = $false
+    try {
+        $started = $child.Start()
+        if (!$started) { throw 'Cannot start curl.' }
+        $reader = $child.StandardError
+        while ($true) {
+            $line = $reader.ReadLineAsync()
+            while (!$line.Wait(150)) { Test-StopUpdate }
+            Test-StopUpdate
+            if ($null -eq $line.Result) { break }
+            if ($line.Result) { Write-Host $line.Result }
+        }
+        while (!$child.WaitForExit(150)) { Test-StopUpdate }
+        return $child.ExitCode
+    } finally {
+        try { if ($started -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
+        finally { $child.Dispose() }
+    }
 }
 function Get-LocalSqlPasswordPath([string]$Server) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -124,6 +156,7 @@ function Close-UpdateTargets([string]$Root, [string[]]$TargetExeNames, [bool]$Sa
     $running = @(Get-TargetProcesses $Root $TargetExeNames)
     if (!$running.Count) { return }
     foreach ($p in $running) {
+        Test-StopUpdate
         if ($p.HasExited) { continue }
         Write-Host "Closing $($p.ProcessName) (PID $($p.Id))..."
         try { $null = $p.CloseMainWindow() } catch { if (!$p.HasExited) { throw } }
@@ -131,6 +164,7 @@ function Close-UpdateTargets([string]$Root, [string[]]$TargetExeNames, [bool]$Sa
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $previous = ''
     do {
+        Test-StopUpdate
         $pending = @($running | Where-Object { !$_.HasExited })
         if (!$pending.Count) { break }
         $label = ($pending | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
@@ -144,6 +178,7 @@ function Close-UpdateTargets([string]$Root, [string[]]$TargetExeNames, [bool]$Sa
             throw 'Force close declined. Save your work and close the program before retrying.'
         }
         foreach ($p in $pending) {
+            Test-StopUpdate
             if ($p.HasExited) { continue }
             Write-Host "Force closing $($p.ProcessName) (PID $($p.Id))..." -ForegroundColor Yellow
             try { $p.Kill() } catch { if (!$p.HasExited) { throw } }
@@ -165,10 +200,13 @@ function Close-UpdateTargets([string]$Root, [string[]]$TargetExeNames, [bool]$Sa
 function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optional) {
     while ($true) {
         try {
+            Test-StopUpdate
             Write-Host "STEP: $Name" -ForegroundColor Cyan
             return & $Action
         }
         catch {
+            if ($_.Exception.Data.Contains('RollbackIncomplete')) { throw }
+            Test-StopUpdate
             if ($_.Exception.Data.Contains('ServerChoiceCancelled') -or $_.Exception.Data.Contains('RollbackIncomplete') -or $_.Exception.Data.Contains('VersionBlocked')) { throw }
             Write-Warning "$Name failed: $($_.Exception.Message)"
             $prompt = if ($Optional) { 'Enter = retry this step, 0 = skip this step' } else { 'Enter = retry this step, 0 = cancel update' }
@@ -237,12 +275,14 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
 
     # Build a complete, verified rollback snapshot before changing live files.
     foreach ($dir in @(Get-ChildItem -LiteralPath $Payload -Directory -Recurse -Force | Sort-Object { $_.FullName.Length })) {
+        Test-StopUpdate
         $rel = $dir.FullName.Substring($Payload.Length).TrimStart('\')
         $dest = Get-UpdateTarget $Root $rel
         if (Test-Path -LiteralPath $dest -PathType Leaf) { throw "File blocks update directory: $dest" }
         $dirs.Add([pscustomobject]@{ Relative=$rel; Destination=$dest; Existed=(Test-Path -LiteralPath $dest -PathType Container) })
     }
     foreach ($file in @(Get-ChildItem -LiteralPath $Payload -File -Recurse -Force)) {
+        Test-StopUpdate
         $rel = $file.FullName.Substring($Payload.Length).TrimStart('\')
         if ($rel -ieq 'ServerName.txt') { continue }
         $dest = Get-UpdateTarget $Root $rel
@@ -273,6 +313,7 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
     if (@(Get-TargetProcesses $Root $TargetExes).Count -gt 0) { throw 'Application has reopened. No files changed.' }
     try {
         foreach ($dir in $dirs) {
+            Test-StopUpdate
             if (-not $dir.Existed) {
                 if (Test-Path -LiteralPath $dir.Destination) { throw "Unexpected directory appeared: $($dir.Destination)" }
                 $null = New-Item -ItemType Directory -Path $dir.Destination -ErrorAction Stop
@@ -280,6 +321,7 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
             }
         }
         foreach ($entry in $plan) {
+            Test-StopUpdate
             if ($entry.Existed) {
                 if (-not (Test-Path -LiteralPath $entry.Destination -PathType Leaf) -or
                     (Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash -ne $entry.OriginalHash) {
@@ -298,9 +340,15 @@ function Invoke-TransactionalUpdate([string]$Payload, [string]$Root, [string]$Wo
             throw 'ServerName.txt changed unexpectedly during update.'
         }
         foreach ($entry in $plan) {
+            Test-StopUpdate
             if ((Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256).Hash -ne $entry.NewHash) {
                 throw "Final file verification failed: $($entry.Relative)"
             }
+        }
+        if ($UiContext) {
+            [Threading.Monitor]::Enter($UiContext.SyncRoot)
+            try { Test-StopUpdate; $UiContext['Committed']=$true }
+            finally { [Threading.Monitor]::Exit($UiContext.SyncRoot) }
         }
     } catch {
         $updateError = $_.Exception.Message
@@ -611,6 +659,7 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
         Write-Host "Verified LAN update from $serverName. Internet download skipped." -ForegroundColor Green
         return $true
     } catch {
+        Test-StopUpdate
         Write-Host "LAN unavailable or verification failed. Falling back to GitHub: $($_.Exception.Message)" -ForegroundColor Yellow
         return $false
     } finally {
@@ -893,7 +942,7 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot)
 
         if ($attempt -ge 3 -or $exitCode -in @(22,33,36,23)) { throw "Download interrupted (curl code $exitCode). Partial ZIP retained for retry." }
         Write-Host "Download interrupted (code $exitCode). Retrying & resuming in 5 seconds (attempt $attempt)..." -ForegroundColor Yellow
-        Start-Sleep -Seconds 5
+        for ($pause=0; $pause -lt 25; $pause++) { Test-StopUpdate; Start-Sleep -Milliseconds 200 }
     }
 
     Write-Host 'Verifying SHA256 hash...' -ForegroundColor Cyan
@@ -1168,6 +1217,7 @@ try {
         if ($wantArchive) {
             Write-Host 'STEP: Archive previous application folder' -ForegroundColor Cyan
             try {
+                Test-StopUpdate
                 $backupFolder = Join-Path ([IO.Path]::GetPathRoot($root)) 'Backup Before Update'
                 $previous = New-PreviousAppArchive $root $work $appVersion $backupFolder
             } catch {
@@ -1196,7 +1246,13 @@ try {
     Invoke-UpdateStep 'Start Morabaa' { Start-UpdatedMorabaa $exePath $root } -Optional
 } catch {
     if ($UiContext -and $_.Exception.Data.Contains('VersionBlocked')) { $UiContext.VersionBlocked = $_.Exception.Message }
-    Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
+    if ($UiContext -and $_.Exception.Data.Contains('OperatorStop')) {
+        $UiContext['Stopped']=$true
+        Write-Host 'Update stopped by operator.' -ForegroundColor Yellow
+    } else {
+        if ($UiContext -and $_.Exception.Data.Contains('RollbackIncomplete')) { $UiContext['RecoveryError']=$_.Exception.Message }
+        Write-Host "UPDATE FAILED: $($_.Exception.Message)" -ForegroundColor Red
+    }
     if ($previous -and (Test-Path -LiteralPath $previous)) { Write-Host "Old files backup (ZIP) retained: $previous" }
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
 } finally {
