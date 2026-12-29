@@ -102,25 +102,64 @@ function Invoke-FileCopy([string]$Source, [string]$Destination, [switch]$Overlay
     if ($LASTEXITCODE -ge 8) { throw "Robocopy failed (code $LASTEXITCODE)." }
 }
 function Get-TargetProcesses([string]$Root, [string[]]$TargetExeNames) {
-    $ids = @()
-    $targetLower = @($TargetExeNames | ForEach-Object { $_.ToLowerInvariant() })
-    foreach ($proc in Get-Process -ErrorAction SilentlyContinue) {
-        try {
-            if ($proc.Path -and (Test-Within $proc.Path $Root)) {
-                $fileName = [IO.Path]::GetFileName($proc.Path).ToLowerInvariant()
-                if ($targetLower -contains $fileName) { $ids += $proc.Id }
-            }
-        } catch {}
-    }
-    try {
-        foreach ($proc in Get-CimInstance -ClassName Win32_Process -ErrorAction Stop) {
-            if ($proc.ExecutablePath -and (Test-Within $proc.ExecutablePath $Root)) {
-                $fileName = [IO.Path]::GetFileName($proc.ExecutablePath).ToLowerInvariant()
-                if ($targetLower -contains $fileName) { $ids += [int]$proc.ProcessId }
-            }
+    $names = @($TargetExeNames | ForEach-Object {
+        [Management.Automation.WildcardPattern]::Escape([IO.Path]::GetFileNameWithoutExtension($_))
+    } | Sort-Object -Unique)
+    if (!$names.Count) { return }
+    foreach ($proc in Get-Process -Name $names -ErrorAction SilentlyContinue) {
+        if ($proc.HasExited) { continue }
+        $path = $null
+        try { $path = $proc.Path } catch {}
+        if (!$path -and !$proc.HasExited) {
+            $row = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)" -Property ExecutablePath -ErrorAction Stop
+            if ($row) { $path = $row.ExecutablePath }
         }
-    } catch {}
-    if ($ids.Count -gt 0) { Get-Process -Id ($ids | Sort-Object -Unique) -ErrorAction SilentlyContinue }
+        if ($proc.HasExited) { continue }
+        if (!$path) { throw "Cannot verify path for $($proc.ProcessName) (PID $($proc.Id))." }
+        if (($TargetExeNames -contains [IO.Path]::GetFileName($path)) -and (Test-Within $path $Root)) { $proc }
+    }
+}
+
+function Close-UpdateTargets([string]$Root, [string[]]$TargetExeNames, [bool]$Saved) {
+    $running = @(Get-TargetProcesses $Root $TargetExeNames)
+    if (!$running.Count) { return }
+    foreach ($p in $running) {
+        if ($p.HasExited) { continue }
+        Write-Host "Closing $($p.ProcessName) (PID $($p.Id))..."
+        try { $null = $p.CloseMainWindow() } catch { if (!$p.HasExited) { throw } }
+    }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $previous = ''
+    do {
+        $pending = @($running | Where-Object { !$_.HasExited })
+        if (!$pending.Count) { break }
+        $label = ($pending | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
+        if ($label -ne $previous) { Write-Host "Waiting up to 3s total: $label"; $previous = $label }
+        $left = 3000 - $clock.ElapsedMilliseconds
+        if ($left -le 0) { break }
+        Start-Sleep -Milliseconds ([Math]::Min(100, [int]$left))
+    } while ($true)
+    if ($pending.Count) {
+        if (!$Saved -and (Read-UpdaterInput "Work saved? Type YES to force close $label") -ne 'YES') {
+            throw 'Force close declined. Save your work and close the program before retrying.'
+        }
+        foreach ($p in $pending) {
+            if ($p.HasExited) { continue }
+            Write-Host "Force closing $($p.ProcessName) (PID $($p.Id))..." -ForegroundColor Yellow
+            try { $p.Kill() } catch { if (!$p.HasExited) { throw } }
+        }
+        # Allow asynchronous termination to finish, without a fixed sleep per process.
+        $clock.Restart()
+        foreach ($p in $pending) {
+            $left = 1000 - $clock.ElapsedMilliseconds
+            if ($left -gt 0 -and !$p.HasExited) { $null = $p.WaitForExit([int]$left) }
+        }
+    }
+    $remaining = @(Get-TargetProcesses $Root $TargetExeNames)
+    if ($remaining.Count) {
+        $label = ($remaining | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ', '
+        throw "Still running or reopened: $label. Close before retrying."
+    }
 }
 
 function Invoke-UpdateStep([string]$Name, [scriptblock]$Action, [switch]$Optional) {
@@ -1116,37 +1155,7 @@ try {
     if ($payloadExes -notcontains $exeName) { $payloadExes += $exeName }
 
     Invoke-UpdateStep 'Close program processes' {
-    # 1. Request graceful closure first and wait up to 10 seconds
-    $running = @(Get-TargetProcesses $root $payloadExes)
-    foreach ($p in $running) {
-        if (-not $p.HasExited) {
-            $null = $p.CloseMainWindow()
-            $null = $p.WaitForExit(10000)
-        }
-    }
-
-    # 2. Force close any remaining target processes from the update package
-    $stillRunning = @(Get-TargetProcesses $root $payloadExes)
-    if ($stillRunning.Count -gt 0) {
-        Write-Host "Closing target processes forcefully..." -ForegroundColor Yellow
-        foreach ($p in $stillRunning) {
-            try {
-                Write-Host "  Stopping: $($p.ProcessName) (PID: $($p.Id))" -ForegroundColor Yellow
-                Stop-Process -Id $p.Id -Force -ErrorAction Stop
-            } catch {
-                Write-Host "  Could not stop $($p.ProcessName) (PID: $($p.Id)): $($_.Exception.Message)" -ForegroundColor Red
-            }
-        }
-        Start-Sleep -Seconds 2
-    }
-
-    # 3. Verify no target processes remain running
-    $finalCheck = @(Get-TargetProcesses $root $payloadExes)
-    if ($finalCheck.Count -gt 0) {
-        $names = ($finalCheck | ForEach-Object { "$($_.ProcessName) (PID: $($_.Id))" }) -join ', '
-        throw "Target applications still running from install folder: $names"
-    }
-
+        Close-UpdateTargets $root $payloadExes ([bool]($UiContext -and $UiContext['WorkSaved']))
     }
 
     if ($mode -eq 'MAIN') {
