@@ -1236,13 +1236,13 @@ $start.Add_Click({
     $isMain=$mainRadio.Checked
     $archiveRequested=($isMain -and $archiveOption.Checked)
     $selectedType=if($isMain){'رئيسية — بكب SQL وتحديث الملفات'}else{'فرعية — تحديث الملفات فقط'}
-    $answer=[Windows.Forms.MessageBox]::Show($form,($selectedType+[Environment]::NewLine+'هل تم حفظ العمل وإغلاق البرنامج في كل الفرعيات المرتبطة؟'),'تأكيد بدء التحديث','YesNo','Question')
+    $answer=[Windows.Forms.MessageBox]::Show($form,($selectedType+[Environment]::NewLine+'هل حفظت العمل على هذا الجهاز وأغلقت البرنامج بكل الفرعيات المرتبطة؟ سيُغلق البرنامج إجبارياً إذا بقي مفتوحاً بعد ٣ ثوانٍ.'),'تأكيد بدء التحديث','YesNo','Question')
     if($answer -ne 'Yes'){return}
     $log.Clear();$phaseBar.Value=0;$downloadBar.Value=0;$downloadLabel.Text='التحميل: —';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($isMain){''}else{'0'}
     $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
-    $context=[hashtable]::Synchronized(@{Presets=$presets;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
+    $context=[hashtable]::Synchronized(@{Presets=$presets;WorkSaved=$true;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
