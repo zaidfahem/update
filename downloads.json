@@ -1,6 +1,22 @@
 {
-  "685.1": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1798637063823006135_85.1.rar?download=1",
-  "684.5": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1791377587898344988_Debug%20684.5.rar?download=1",
-  "683.5": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1787914580244565390_Debug%20683.5-2.rar?download=1"
-  "677.5": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1787914495769628190_Morabaa%207.0.77.5%20-%202.rar?download=1"
+  "685.1": {
+    "url": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1798637063823006135_85.1.rar?download=1",
+    "size": 156462843,
+    "sha256": "08A79CFB6D9D4B9652C30BD58E1A80A16C9C362889420EB3F8C52C0A0804A174"
+  },
+  "684.5": {
+    "url": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1791377587898344988_Debug%20684.5.rar?download=1",
+    "size": 155926206,
+    "sha256": "823B90E06F364698892FEA1FDD6BB3FB726E8E5281F4BDA33EAE251AAD86E9F6"
+  },
+  "683.5": {
+    "url": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1787914580244565390_Debug%20683.5-2.rar?download=1",
+    "size": 155530514,
+    "sha256": "EEAAF759D091942B5554ECE97875FC2B0C0FF6FAB9EE40B2758B60F6F8FCC680"
+  },
+  "677.5": {
+    "url": "https://api.morab-support.xyz/r2-file/morabaasupport/fastsync/1787914495769628190_Morabaa%207.0.77.5%20-%202.rar?download=1",
+    "size": 129813805,
+    "sha256": "8CFD8EB80A65BE987151038DB9DD2892EA32C586F6CBDD47573FA4C487C5615F"
+  }
 }
