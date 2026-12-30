@@ -1057,7 +1057,7 @@ $releaseTimer.Add_Tick({
     $releaseTimer.Stop()
     try{
         $result=@($releaseState.PS.EndInvoke($releaseState.Job) | ForEach-Object {[string]$_})
-        if($releaseState.PS.HadErrors){throw 'GitHub release list request failed.'}
+        if($releaseState.PS.HadErrors){throw 'Cannot read downloads.json.'}
         Set-ReleaseChoices $result
     }catch{$releaseStatus.Text='تعذر جلب القائمة — أعد المحاولة';$releaseStatus.ForeColor=[Drawing.Color]::Gold}
     finally{
@@ -1074,7 +1074,7 @@ $phaseNames=@{
 'Choose PC type'=@(12,'تحديد نوع الحاسبة')
 'Create temporary workspace'=@(16,'تهيئة ملفات التحديث')
 'Download and verify update'=@(23,'تحميل التحديث والتحقق منه')
-'Extract and validate ZIP'=@(45,'فك الضغط والتحقق')
+'Extract and validate package'=@(45,'فك الضغط والتحقق')
 'Close program processes'=@(52,'إغلاق البرنامج')
 'SQL backup (re-enter password on retry)'=@(62,'أخذ بكب قاعدة البيانات')
 'Archive previous application folder'=@(72,'نسخ ملفات البرنامج القديمة')
@@ -1103,9 +1103,9 @@ function Show-EngineMessage([string]$message,[Drawing.Color]$color=$white) {
             $downloadBar.Value=[int][Math]::Min(100,[Math]::Max(0,$n));$downloadLabel.Text="التحميل: $($downloadBar.Value)%"
             if($line -match '#'){continue}
         }
-        if($line -match 'Verified (LAN update|GitHub download|cached download)'){$downloadBar.Value=100;$downloadLabel.Text='التحميل: 100% — تم التحقق';$etaLabel.Text='المتبقي: 0'}
+        if($line -match 'Verified (LAN update|direct download|cached download)'){$downloadBar.Value=100;$downloadLabel.Text='التحميل: 100% — تم التحقق';$etaLabel.Text='المتبقي: 0'}
         if($line -match 'Automatically detected: (.+)$'){$pathBox.Text=Split-Path -Parent $Matches[1];$pathHint.Text='تم اكتشاف المسار بنجاح';$pathHint.ForeColor=[MorabaaUiDarkV3.DrawUtil]::Green}
-        if($line -match 'Falling back to GitHub'){$downloadBar.Value=0;$downloadLabel.Text='التحميل من GitHub';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'}
+        if($line -match 'Falling back to direct download'){$downloadBar.Value=0;$downloadLabel.Text='التحميل المباشر';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'}
         $c=$color
         if($line -match 'UPDATE FAILED|ROLLBACK INCOMPLETE'){$c=[Drawing.Color]::LightCoral}
         elseif($line -match 'verified|successfully|Rollback complete'){$c=[Drawing.Color]::PaleGreen}
