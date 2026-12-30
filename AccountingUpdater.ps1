@@ -31,38 +31,88 @@ function Read-UpdaterInput([string]$Message, [switch]$AsSecureString) {
     $UiContext.Requests.Enqueue($request)
     try { $request.Signal.Wait(); Test-StopUpdate; return $request.Value } finally { $request.Signal.Dispose() }
 }
-function Invoke-UpdaterCurl([string]$Executable, [string[]]$Arguments) {
-    if (-not $UiContext) {
-        & $Executable @Arguments
-        return $LASTEXITCODE
-    }
+function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]$Url,[string]$Path,[long]$Size,[string]$Hash) {
     Test-StopUpdate
+    if ($Size -le 0 -or $Hash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid package metadata.' }
+    if ((Test-Path -LiteralPath $Path) -and ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe download file.' }
     $child = New-Object Diagnostics.Process
     $child.StartInfo.FileName = $Executable
     $child.StartInfo.UseShellExecute = $false
     $child.StartInfo.CreateNoWindow = $true
+    $child.StartInfo.RedirectStandardOutput = $true
     $child.StartInfo.RedirectStandardError = $true
-    $child.StartInfo.Arguments = ($Arguments | ForEach-Object {
-        if ($_.Contains('"') -or $_.EndsWith('\')) { throw 'Invalid download argument.' }
-        '"' + $_ + '"'
-    }) -join ' '
     $started = $false
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $file = $null
     try {
-        $started = $child.Start()
-        if (!$started) { throw 'Cannot start curl.' }
-        $reader = $child.StandardError
-        while ($true) {
-            $line = $reader.ReadLineAsync()
-            while (!$line.Wait(150)) { Test-StopUpdate }
+        $file = [IO.File]::Open($Path,'OpenOrCreate','ReadWrite','None')
+        $offset = $file.Length
+        if ($offset -gt $Size) { throw 'Unexpected partial package size.' }
+        $buffer = New-Object byte[] 131072
+        # Only read the existing prefix on resume. Hash new bytes directly from curl.
+        while ($file.Position -lt $offset) {
             Test-StopUpdate
-            if ($null -eq $line.Result) { break }
-            if ($line.Result) { Write-Host $line.Result }
+            $n = $file.Read($buffer,0,$buffer.Length)
+            if (!$n) { throw 'Cannot read partial package.' }
+            $null = $sha.TransformBlock($buffer,0,$n,$null,0)
         }
-        while (!$child.WaitForExit(150)) { Test-StopUpdate }
-        return $child.ExitCode
+        if ($offset -lt $Size) {
+            $parts = @('-q','--silent','--show-error') + $Options
+            if ($offset) { $parts += @('--continue-at',"$offset") }
+            $parts += @('--output','-','--url',$Url)
+            $child.StartInfo.Arguments = ($parts | ForEach-Object {
+                if ($_.Contains('"') -or $_.EndsWith('\')) { throw 'Invalid download argument.' }
+                '"' + $_ + '"'
+            }) -join ' '
+            $started = $child.Start()
+            if (!$started) { throw 'Cannot start curl.' }
+            $errors = $child.StandardError.ReadToEndAsync()
+            $stream = $child.StandardOutput.BaseStream
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $next = 0
+            $filled = 0
+            while ($true) {
+                $read = $stream.ReadAsync($buffer,$filled,($buffer.Length-$filled))
+                while (!$read.Wait(150)) { Test-StopUpdate }
+                $filled += $read.Result
+                if ($read.Result -and $filled -lt $buffer.Length -and $clock.ElapsedMilliseconds -lt $next) { continue }
+                Test-StopUpdate
+                if ($file.Position + $filled -gt $Size) { throw 'Package exceeds expected size.' }
+                if ($filled) {
+                    $file.Write($buffer,0,$filled)
+                    $null = $sha.TransformBlock($buffer,0,$filled,$null,0)
+                    $filled = 0
+                }
+                if (!$read.Result) { break }
+                if ($clock.ElapsedMilliseconds -ge $next) {
+                    $next = $clock.ElapsedMilliseconds + 500
+                    $done = $file.Position
+                    $pct = [Math]::Min(99,[int][Math]::Floor(100.0*$done/$Size))
+                    $rate = ($done-$offset)/[Math]::Max(0.01,$clock.Elapsed.TotalSeconds)
+                    $speed = [math]::Round($rate/1MB,2)
+                    $eta = [TimeSpan]::FromSeconds([Math]::Ceiling(($Size-$done)/$rate)).ToString('hh\:mm\:ss')
+                    if ($UiContext) { Write-Host "$pct $Size $pct $done 0 0 $($speed)M 0 --:--:-- 00:00:00 $eta $($speed)M" }
+                    else { Write-Host "$pct%  $speed MB/s  ETA $eta" }
+                }
+            }
+            while (!$child.WaitForExit(150)) { Test-StopUpdate }
+            Test-StopUpdate
+            if ($child.ExitCode -ne 0) {
+                if ($errors.Result) { Write-Warning $errors.Result.Trim() }
+                return $child.ExitCode
+            }
+        }
+        if ($file.Length -ne $Size) { return 18 }
+        $null = $sha.TransformFinalBlock($buffer,0,0)
+        if ([BitConverter]::ToString($sha.Hash).Replace('-','') -ne $Hash) {
+            $file.SetLength(0)
+            throw 'Package SHA256 mismatch. Download discarded.'
+        }
+        $file.Flush()
+        return 0
     } finally {
         try { if ($started -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
-        finally { $child.Dispose() }
+        finally { $child.Dispose(); $sha.Dispose(); if ($file) { $file.Dispose() } }
     }
 }
 function Get-LocalSqlPasswordPath([string]$Server) {
@@ -641,16 +691,13 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
         $remaining = 10.0 - $connectTimer.Elapsed.TotalSeconds
         if ($remaining -le 0) { throw 'LAN connection deadline reached (10 seconds).' }
         $connectTimeout = ([Math]::Max(0.001,$remaining)).ToString('0.000',[System.Globalization.CultureInfo]::InvariantCulture)
-        # The default curl progress meter shows percent, speed and estimated time left.
+        # Stream the transfer and report progress while hashing.
         # Fall back when throughput stays below 1 KiB/s for ten seconds.
         Write-Host 'Downloading from LAN (progress, speed and remaining time):' -ForegroundColor Cyan
         $options = @('--noproxy','*','--fail','--show-error','--connect-timeout',$connectTimeout,'--max-time','600','--speed-time','10','--speed-limit','1024')
         if ($serverName -ne $ip) { $options += @('--resolve',"$($serverName):8765:$ip") }
-        $exitCode = Invoke-UpdaterCurl $curl.Source ($options + @('-o',$partial,$uri))
+        $exitCode = Invoke-VerifiedTransfer $curl.Source $options $uri $partial $ExpectedSize $ExpectedHash
         if ($exitCode -ne 0) { throw "LAN transfer failed (curl $exitCode)." }
-        Write-Host 'LAN download finished. Verifying SHA256 and file size...' -ForegroundColor Cyan
-        if ((Get-Item -LiteralPath $partial).Length -ne $ExpectedSize -or
-            (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'LAN package did not match GitHub SHA256 and size.' }
         if (Test-Path -LiteralPath $ZipPath) {
             $target = Get-Item -LiteralPath $ZipPath -Force
             if ($target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe existing download path.' }
@@ -684,7 +731,7 @@ function Start-LanDistribution([string]$ZipPath) {
         $cacheZip = Join-Path $cacheDir $zipItem.Name
         Copy-Item -LiteralPath $zipItem.FullName -Destination $cacheZip -ErrorAction Stop
         if ((Get-FileHash -LiteralPath $cacheZip -Algorithm SHA256).Hash -ne
-            (Get-FileHash -LiteralPath $zipItem.FullName -Algorithm SHA256).Hash) { throw 'Local LAN cache hash mismatch.' }
+            $script:PackageDigest) { throw 'Local LAN cache hash mismatch.' }
         $helper = Join-Path $cacheDir 'serve.ps1'
         $helperSource = @'
 param([Parameter(Mandatory=$true)][string]$CacheDir,[Parameter(Mandatory=$true)][string]$ZipName)
@@ -882,6 +929,7 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot)
         throw 'The release asset is missing its SHA256 digest.'
     }
     $expectedHash = $Matches[1].ToUpperInvariant()
+    $script:PackageDigest = $expectedHash
     $expectedSize = [long]$asset.size
     $actualTag = [string]$release.tag_name
     if ($actualTag -cne $tag) { throw 'GitHub returned a different release tag.' }
@@ -931,24 +979,13 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot)
     $attempt = 0
     while ($true) {
         $attempt++
-        $exitCode = Invoke-UpdaterCurl $curl.Source @('-L','-C','-','--progress-bar','--fail','--max-time','0','--connect-timeout','30','--speed-time','30','--speed-limit','1024','-o',$zipPath,$downloadUrl)
-
-        if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
-            $currentSize = (Get-Item -LiteralPath $zipPath).Length
-            if ($currentSize -eq $expectedSize) {
-                break
-            }
-        }
-
+        $exitCode = Invoke-VerifiedTransfer $curl.Source @('-L','--fail','--max-time','0','--connect-timeout','30','--speed-time','30','--speed-limit','1024') $downloadUrl $zipPath $expectedSize $expectedHash
+        if ($exitCode -eq 0) { break }
         if ($attempt -ge 3 -or $exitCode -in @(22,33,36,23)) { throw "Download interrupted (curl code $exitCode). Partial ZIP retained for retry." }
         Write-Host "Download interrupted (code $exitCode). Retrying & resuming in 5 seconds (attempt $attempt)..." -ForegroundColor Yellow
         for ($pause=0; $pause -lt 25; $pause++) { Test-StopUpdate; Start-Sleep -Milliseconds 200 }
     }
 
-    Write-Host 'Verifying SHA256 hash...' -ForegroundColor Cyan
-    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $expectedHash) {
-        throw 'GitHub asset SHA256 mismatch after download.'
-    }
     Write-Host "Verified GitHub download: $actualTag" -ForegroundColor Green
     return $zipPath
 }
