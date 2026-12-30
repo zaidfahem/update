@@ -36,7 +36,8 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
     if ($Size -le 0 -or $Hash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid package metadata.' }
     if ((Test-Path -LiteralPath $Path) -and ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe download file.' }
     $child = New-Object Diagnostics.Process
-    $child.StartInfo.FileName = $Executable
+    $client=$null;$response=$null
+    if($Executable){$child.StartInfo.FileName = $Executable}
     $child.StartInfo.UseShellExecute = $false
     $child.StartInfo.CreateNoWindow = $true
     $child.StartInfo.RedirectStandardOutput = $true
@@ -49,7 +50,7 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
         $offset = $file.Length
         if ($offset -gt $Size) { throw 'Unexpected partial package size.' }
         $buffer = New-Object byte[] 131072
-        # Only read the existing prefix on resume. Hash new bytes directly from curl.
+        # Only read the existing prefix on resume. Hash new bytes directly from the response stream.
         while ($file.Position -lt $offset) {
             Test-StopUpdate
             $n = $file.Read($buffer,0,$buffer.Length)
@@ -57,6 +58,24 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
             $null = $sha.TransformBlock($buffer,0,$n,$null,0)
         }
         if ($offset -lt $Size) {
+            if (!$Executable) {
+                Add-Type -AssemblyName System.Net.Http
+                $handler=[Net.Http.HttpClientHandler]::new()
+                $handler.AllowAutoRedirect=$false
+                $client=[Net.Http.HttpClient]::new($handler)
+                $client.Timeout=[TimeSpan]::FromSeconds(30)
+                if ($offset) { $client.DefaultRequestHeaders.Range=[Net.Http.Headers.RangeHeaderValue]::new($offset,$null) }
+                $task=$client.GetAsync($Url,[Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+                while(!$task.Wait(150)){Test-StopUpdate}
+                $response=$task.GetAwaiter().GetResult()
+                if ($response.StatusCode -eq 206) {
+                    $range=$response.Content.Headers.ContentRange
+                    if(!$range -or $range.From -ne $offset -or $range.Length -ne $Size){throw 'Unexpected download range.'}
+                } elseif ($response.StatusCode -eq 200) {
+                    if ($offset) { $file.SetLength(0);$file.Position=0;$offset=0;$sha.Initialize() }
+                } else {throw "Download returned HTTP $([int]$response.StatusCode)."}
+                $stream=$response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            } else {
             $parts = @('-q','--silent','--show-error') + $Options
             if ($offset) { $parts += @('--continue-at',"$offset") }
             $parts += @('--output','-','--url',$Url)
@@ -68,12 +87,14 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
             if (!$started) { throw 'Cannot start curl.' }
             $errors = $child.StandardError.ReadToEndAsync()
             $stream = $child.StandardOutput.BaseStream
+            }
             $clock = [Diagnostics.Stopwatch]::StartNew()
             $next = 0
             $filled = 0
             while ($true) {
                 $read = $stream.ReadAsync($buffer,$filled,($buffer.Length-$filled))
-                while (!$read.Wait(150)) { Test-StopUpdate }
+                $idle=[Diagnostics.Stopwatch]::StartNew()
+                while (!$read.Wait(150)) { Test-StopUpdate; if($idle.Elapsed.TotalSeconds -gt 35){throw "Download stalled."} }
                 $filled += $read.Result
                 if ($read.Result -and $filled -lt $buffer.Length -and $clock.ElapsedMilliseconds -lt $next) { continue }
                 Test-StopUpdate
@@ -95,11 +116,13 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
                     else { Write-Host "$pct%  $speed MB/s  ETA $eta" }
                 }
             }
+            if($started){
             while (!$child.WaitForExit(150)) { Test-StopUpdate }
             Test-StopUpdate
             if ($child.ExitCode -ne 0) {
                 if ($errors.Result) { Write-Warning $errors.Result.Trim() }
                 return $child.ExitCode
+            }
             }
         }
         if ($file.Length -ne $Size) { return 18 }
@@ -112,7 +135,7 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
         return 0
     } finally {
         try { if ($started -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() } }
-        finally { $child.Dispose(); $sha.Dispose(); if ($file) { $file.Dispose() } }
+        finally { if($response){$response.Dispose()}; if($client){$client.Dispose()}; $child.Dispose(); $sha.Dispose(); if ($file) { $file.Dispose() } }
     }
 }
 function Get-LocalSqlPasswordPath([string]$Server) {
@@ -670,7 +693,7 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
     $partial = $null
     try {
         $serverName = Get-LanServerName (Get-MorabaaServer $InstallRoot)
-        if (-not $serverName) { Write-Host 'No LAN hostname in ServerName.txt. Using GitHub.'; return $false }
+        if (-not $serverName) { Write-Host 'No LAN hostname in ServerName.txt. Using direct download.'; return $false }
         # Bound DNS and the TCP connection to a single ten-second budget.
         Write-Host "Resolving configured server: $serverName (up to 10 seconds to connect)" -ForegroundColor Cyan
         $connectTimer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -680,7 +703,7 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
         if ($address.Count -eq 0) { throw 'Configured server did not resolve to a private IPv4 address.' }
         $ip = $address[0].ToString()
         $fileName = [IO.Path]::GetFileName($ZipPath)
-        if ($fileName -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.zip$') { throw 'Unexpected cache filename.' }
+        if ($fileName -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.(?:zip|rar)$') { throw 'Unexpected cache filename.' }
         $cache = Get-Item -LiteralPath (Split-Path -Parent $ZipPath) -Force
         if (-not $cache.PSIsContainer -or ($cache.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe LAN destination.' }
         $partial = Join-Path $cache.FullName ('LAN_' + [Guid]::NewGuid().ToString('N') + '.part')
@@ -707,7 +730,7 @@ function Try-LanZip([string]$InstallRoot, [string]$ZipPath, [long]$ExpectedSize,
         return $true
     } catch {
         Test-StopUpdate
-        Write-Host "LAN unavailable or verification failed. Falling back to GitHub: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "LAN unavailable or verification failed. Falling back to direct download: $($_.Exception.Message)" -ForegroundColor Yellow
         return $false
     } finally {
         if ($partial -and (Test-Path -LiteralPath $partial -PathType Leaf)) {
@@ -726,7 +749,7 @@ function Start-LanDistribution([string]$ZipPath) {
     try {
         $zipItem = Get-Item -LiteralPath $ZipPath -Force
         if ($zipItem.PSIsContainer -or ($zipItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            $zipItem.Name -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.zip$') { throw 'Unsafe LAN cache package.' }
+            $zipItem.Name -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.(?:zip|rar)$') { throw 'Unsafe LAN cache package.' }
         $null = New-Item -ItemType Directory -Path $cacheDir
         $cacheZip = Join-Path $cacheDir $zipItem.Name
         Copy-Item -LiteralPath $zipItem.FullName -Destination $cacheZip -ErrorAction Stop
@@ -757,7 +780,7 @@ $cache=Get-Item -LiteralPath $CacheDir -Force
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 if (-not $cache.PSIsContainer -or ($cache.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
     $cache.Parent.FullName.TrimEnd('\') -ine $temp -or $cache.Name -notmatch '^MorabaaLan_[a-fA-F0-9]{32}$' -or
-    $ZipName -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.zip$') { throw 'Invalid cache.' }
+    $ZipName -notmatch '^Morabaa7_[A-Za-z0-9._-]+\.(?:zip|rar)$') { throw 'Invalid cache.' }
 $zip=Get-Item -LiteralPath (Join-Path $cache.FullName $ZipName) -Force
 if ($zip.PSIsContainer -or ($zip.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid ZIP.' }
 $listener=$null
@@ -795,7 +818,7 @@ try {
             if(-not $allowed){$response.StatusCode=403;continue}
             if($ctx.Request.HttpMethod -notin @('GET','HEAD') -or $ctx.Request.Url.AbsolutePath -cne $exactPath -or $ctx.Request.Url.Query){$response.StatusCode=404;continue}
             $response.StatusCode=200
-            $response.ContentType='application/zip'
+            $response.ContentType=if($ZipName -like '*.rar'){'application/vnd.rar'}else{'application/zip'}
             $response.ContentLength64=$zip.Length
             $response.Headers.Add('Cache-Control','no-store')
             if($ctx.Request.HttpMethod -eq 'GET'){
@@ -837,9 +860,9 @@ try {
             throw $reason
         }
         Write-Host "LAN update distributor ready for 2 hours at $env:COMPUTERNAME port 8765." -ForegroundColor Green
-        Write-Host 'Only the verified public ZIP is served. No Windows sharing settings were changed.' -ForegroundColor Cyan
+        Write-Host 'Only the verified public package is served. No Windows sharing settings were changed.' -ForegroundColor Cyan
     } catch {
-        Write-Warning "LAN distribution unavailable: $($_.Exception.Message). Branches will use GitHub."
+        Write-Warning "LAN distribution unavailable: $($_.Exception.Message). Branches will use direct downloads."
         if (-not $process -or $process.HasExited) {
             foreach ($file in @($cacheZip,$helper)) {
                 if ($file -and (Test-Path -LiteralPath $file -PathType Leaf) -and (Test-Within $file $cacheDir)) {
@@ -871,31 +894,63 @@ function Assert-MorabaaNotOlder([string]$Installed, [string]$Target, [string]$So
     }
 }
 
-# Return only published, stable releases with an uploaded, verifiable package.
 function Get-AvailableReleaseTags {
-    $api='https://api.github.com/repos/zaidfahem/update/releases'
-    $headers=@{'Accept'='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
-    $seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-    $ordered=New-Object 'System.Collections.Generic.List[object]'
-    for($page=1;$page -le 20;$page++){
-        $response=Invoke-RestMethod -Uri ($api+'?per_page=100&page='+$page) -Headers $headers -UserAgent 'MorabaaUpdater/3.0' -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
-        $releases=@($response | Where-Object { $_ })
-        foreach($release in $releases){
-            if($release.draft -or $release.prerelease){continue}
-            $assets=@($release.assets | Where-Object {$_.name -ceq 'Morabaa7.zip' -and $_.state -eq 'uploaded'})
-            if($assets.Count -ne 1 -or -not $assets[0].PSObject.Properties['digest'] -or $assets[0].digest -notmatch '^sha256:[a-fA-F0-9]{64}$' -or [long]$assets[0].size -le 0){continue}
-            $tag=[string]$release.tag_name
-            $version=ConvertTo-MorabaaReleaseVersion $tag
-            if($null -ne $version -and $seen.Add($tag)){$ordered.Add([pscustomobject]@{Tag=$tag;Version=$version})}
-        }
-        if($releases.Count -lt 100){break}
+    $uri='https://raw.githubusercontent.com/zaidfahem/update/main/downloads.json'
+    $manifest=Invoke-RestMethod -Uri $uri -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+    if($manifest -is [string]){$manifest=ConvertFrom-Json -InputObject $manifest -ErrorAction Stop}
+    $script:DirectPackages=@{}
+    foreach($prop in $manifest.PSObject.Properties){
+        $key=$prop.Name
+        $item=$prop.Value
+        if($key -notmatch '^\d+\.\d+$' -or !(ConvertTo-MorabaaReleaseVersion $key)){throw "Invalid release: $key"}
+        if($item.url -notmatch '^https://[^\s"?#]+\.(rar|zip)(\?[^\s"#]*)?$' -or [long]$item.size -le 0 -or $item.sha256 -notmatch '^[0-9a-f]{64}$'){throw "Invalid download metadata: $key"}
+        $script:DirectPackages[$key]=$item
     }
-    foreach($item in ($ordered | Sort-Object -Property @{Expression={$_.Version};Descending=$true},@{Expression={$_.Tag};Descending=$true})){Write-Output $item.Tag}
+    if(!$script:DirectPackages.Count){throw 'Empty downloads.json'}
+    $script:DirectPackages.Keys | Sort-Object {[version]$_} -Descending
 }
-function Select-UpdateReleaseTag {
+function Get-RarTool([string]$WorkFolder) {
+    foreach($base in @($env:ProgramW6432,$env:ProgramFiles,[Environment]::GetFolderPath('ProgramFilesX86'))){
+        if(!$base){continue}
+        $app=Join-Path $base 'WinRAR\UnRAR.exe'
+        if(Test-Path -LiteralPath $app -PathType Leaf){
+            $sig=Get-AuthenticodeSignature -LiteralPath $app
+            if($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -like 'CN=win.rar GmbH,*' -and (Get-Item $app).VersionInfo.FileMajorPart -ge 7){return $app}
+        }
+    }
+    if(![Environment]::Is64BitOperatingSystem){throw 'Install WinRAR 7 or newer on this 32-bit PC.'}
+    $tar=Join-Path $env:SystemRoot 'System32\tar.exe'
+    if(!(Test-Path -LiteralPath $tar)){throw 'Windows tar unavailable. Install WinRAR 7 or newer.'}
+    $folder=Join-Path $WorkFolder ('unrar_'+[guid]::NewGuid().ToString('N'))
+    $null=New-Item -ItemType Directory -Path $folder
+    $sfx=Join-Path $folder 'unrarw64.exe'
+    $app=Join-Path $folder 'UnRAR.exe'
+    Write-Host 'Downloading verified portable UnRAR from RARLAB...'
+    $code=Invoke-VerifiedTransfer '' @() 'https://www.rarlab.com/rar/unrarw64.exe' $sfx 724112 '45559DCBF0BD37416FEDE4EE657EE2129599DA4D0CF0C1D31D033AEB8A637CD2'
+    if($code){throw 'Portable UnRAR download failed. Install WinRAR 7 or newer.'}
+    & $tar -xf $sfx -C $folder UnRAR.exe license.txt
+    if($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $app).Hash -ne 'D8C4830D950A7DC14E3AA3FC7FB1E97ED6DD3259CED121FEE8A13945CBB660EE'){throw 'UnRAR verification failed.'}
+    return $app
+}
+function Expand-UpdatePackage([string]$Package,[string]$Destination,[string]$WorkFolder){
+    if($Package.EndsWith('.zip',[StringComparison]::OrdinalIgnoreCase)){
+        Expand-Archive -LiteralPath $Package -DestinationPath $Destination
+        return
+    }
+    $tool=Get-RarTool $WorkFolder
+    $names=@(& $tool lb -p- $Package)
+    if($LASTEXITCODE -ne 0 -or !$names.Count){throw 'Cannot list RAR package.'}
+    foreach($entryName in $names){
+        if($entryName -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))'){throw 'Unsafe RAR path.'}
+    }
+    Test-StopUpdate
+    $null=New-Item -ItemType Directory -Path $Destination
+    & $tool x -idq -p- -o- -ol- $Package ($Destination+'\')
+    if($LASTEXITCODE -ne 0){throw "RAR extraction failed: $LASTEXITCODE"}
+    Test-StopUpdate
+}
+function Select-UpdateReleaseTag([string[]]$tags) {
     if($UiContext){return [string]$UiContext.SelectedRelease}
-    $tags=@()
-    $tags=@(Get-AvailableReleaseTags)
     if($tags.Count -eq 0){throw 'No verified numeric releases available.'}
     Write-Host 'Available releases:' -ForegroundColor Cyan
     for($i=0;$i -lt $tags.Count;$i++){Write-Host ("  {0}. {1}" -f ($i+1),$tags[$i])}
@@ -905,44 +960,30 @@ function Select-UpdateReleaseTag {
     if(-not [int]::TryParse($choice,[ref]$index) -or $index -lt 1 -or $index -gt $tags.Count){throw 'Choose a number from the release list or press Enter for the highest verified version.'}
     return $tags[$index-1]
 }
-function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
-    $repo = 'zaidfahem/update'
-    $tag = Select-UpdateReleaseTag
-    if (-not $tag) {
-        $available = @(Get-AvailableReleaseTags)
-        if ($available.Count -eq 0) { throw 'No verified numeric releases available.' }
-        $tag = $available[0]
-    }
+function Get-UpdatePackage([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
+    $available = @(Get-AvailableReleaseTags)
+    $tag = Select-UpdateReleaseTag $available
+    if (!$tag) { $tag = $available[0] }
+    if (!$script:DirectPackages.ContainsKey($tag)) { throw "Release $tag unavailable. Refresh the list." }
     $installedVersion = Get-MorabaaVersion (Join-Path $InstallRoot 'Morabaa 7.exe')
     Assert-MorabaaNotOlder $installedVersion $tag 'selected release'
     Write-Host "Version check: installed $installedVersion; selected $tag" -ForegroundColor Cyan
-    $assetName = 'Morabaa7.zip'
-    $api = "https://api.github.com/repos/$repo/releases"
-    $lookup = "$api/tags/$([Uri]::EscapeDataString($tag))"
-    $headers = @{ 'Accept'='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28' }
-    $release = Invoke-RestMethod -Uri $lookup -Headers $headers -UserAgent 'MorabaaUpdater/3.0' -UseBasicParsing -TimeoutSec 60
-    if ($release.draft -or $release.prerelease) { throw 'Draft and prerelease builds are not permitted.' }
-    $assets = @($release.assets | Where-Object { $_.name -ceq $assetName -and $_.state -eq 'uploaded' })
-    if ($assets.Count -ne 1) { throw "No unique uploaded asset named $assetName." }
-    $asset = $assets[0]
-    if (-not $asset.PSObject.Properties['digest'] -or $asset.digest -notmatch '^sha256:([a-fA-F0-9]{64})$') {
-        throw 'The release asset is missing its SHA256 digest.'
-    }
-    $expectedHash = $Matches[1].ToUpperInvariant()
-    $script:PackageDigest = $expectedHash
-    $expectedSize = [long]$asset.size
-    $actualTag = [string]$release.tag_name
-    if ($actualTag -cne $tag) { throw 'GitHub returned a different release tag.' }
-    Assert-MorabaaNotOlder $installedVersion $actualTag 'release'
-    $downloadUrl = "https://github.com/$repo/releases/download/$([Uri]::EscapeDataString($actualTag))/$assetName"
-
+    $item=$script:DirectPackages[$tag]
+    $actualTag=$tag
+    $script:SelectedPackageTag=$tag
+    $expectedHash=$item.sha256
+    $script:PackageDigest=$expectedHash
+    $expectedSize=[long]$item.size
+    $downloadUrl=$item.url
+    $extension=[IO.Path]::GetExtension(([uri]$downloadUrl).AbsolutePath).ToLowerInvariant()
+    if($extension -notin '.rar','.zip'){throw 'Unknown package format.'}
     # Fixed cache folder so resumed or completed downloads are always found
     $downloadDir = Join-Path ([IO.Path]::GetTempPath()) 'MorabaaUpdates'
     if (-not (Test-Path -LiteralPath $downloadDir -PathType Container)) {
         $null = New-Item -ItemType Directory -Path $downloadDir -Force
     }
     $safeTag = $actualTag -replace '[^a-zA-Z0-9._-]', '_'
-    $zipPath = Join-Path $downloadDir "Morabaa7_$safeTag.zip"
+    $zipPath = Join-Path $downloadDir "Morabaa7_$safeTag$extension"
     $sizeMB = [math]::Round($expectedSize / 1MB, 1)
 
     # Check if file already exists
@@ -970,23 +1011,24 @@ function Get-GitHubZip([string]$WorkFolder, [string]$Mode, [string]$InstallRoot)
 
     if ($Mode -eq 'BRANCH' -and (Try-LanZip $InstallRoot $zipPath $expectedSize $expectedHash)) { return $zipPath }
 
-    # Open-ended timeout with automatic resume and retry loop
-    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
-    if (-not $curl) {
-        throw 'curl.exe is required for resumable downloads with unlimited timeout.'
-    }
-
+    Write-Host 'Downloading from direct server...' -ForegroundColor Cyan
     $attempt = 0
     while ($true) {
         $attempt++
-        $exitCode = Invoke-VerifiedTransfer $curl.Source @('-L','--fail','--max-time','0','--connect-timeout','30','--speed-time','30','--speed-limit','1024') $downloadUrl $zipPath $expectedSize $expectedHash
+        try { $exitCode = Invoke-VerifiedTransfer '' @() $downloadUrl $zipPath $expectedSize $expectedHash }
+        catch {
+            Test-StopUpdate
+            if($attempt -ge 3 -or $_.Exception.Message -match 'SHA256|exceeds expected|HTTP 4'){throw}
+            Write-Warning $_.Exception.Message
+            $exitCode=18
+        }
         if ($exitCode -eq 0) { break }
-        if ($attempt -ge 3 -or $exitCode -in @(22,33,36,23)) { throw "Download interrupted (curl code $exitCode). Partial ZIP retained for retry." }
+        if ($attempt -ge 3 -or $exitCode -in @(22,33,36,23)) { throw "Download interrupted (curl code $exitCode). Partial package retained for retry." }
         Write-Host "Download interrupted (code $exitCode). Retrying & resuming in 5 seconds (attempt $attempt)..." -ForegroundColor Yellow
         for ($pause=0; $pause -lt 25; $pause++) { Test-StopUpdate; Start-Sleep -Milliseconds 200 }
     }
 
-    Write-Host "Verified GitHub download: $actualTag" -ForegroundColor Green
+    Write-Host "Verified direct download: $actualTag" -ForegroundColor Green
     return $zipPath
 }
 function New-VerifiedSqlBackup([string]$InstallRoot, [string]$AppVersion) {
@@ -1087,13 +1129,13 @@ function Clear-SuccessTemp([string]$WorkFolder, [string]$ZipPath) {
                 -not ($cache.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
                 $cache.Parent.FullName.TrimEnd('\') -ieq $tempRoot -and
                 $zip.DirectoryName -ieq $cache.FullName -and
-                $zip.Name -match '^Morabaa7_[A-Za-z0-9._-]+\.zip$' -and
+                $zip.Name -match '^Morabaa7_[A-Za-z0-9._-]+\.(?:zip|rar)$' -and
                 -not ($zip.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 Remove-Item -LiteralPath $zip.FullName -Force -ErrorAction Stop
-                Write-Host 'Downloaded ZIP cleaned.' -ForegroundColor Cyan
-            } else { throw 'ZIP path did not pass the cleanup safety checks. Left untouched.' }
+                Write-Host 'Downloaded package cleaned.' -ForegroundColor Cyan
+            } else { throw 'Package path did not pass the cleanup safety checks. Left untouched.' }
         }
-    } catch { throw "Could not remove downloaded ZIP: $($_.Exception.Message)" }
+    } catch { throw "Could not remove downloaded package: $($_.Exception.Message)" }
     # Remove the unique extraction/staging directory created by this run.
     try {
         if ($WorkFolder -and (Test-Path -LiteralPath $WorkFolder -PathType Container)) {
@@ -1213,22 +1255,24 @@ try {
         $null = New-Item -ItemType Directory -Path $folder
         $folder
     }
-    $zip = Invoke-UpdateStep 'Download and verify update' { Get-GitHubZip $work $mode $root }
+    $zip = Invoke-UpdateStep 'Download and verify update' { Get-UpdatePackage $work $mode $root }
 
-    $payload = Invoke-UpdateStep 'Extract and validate ZIP' {
+    $payload = Invoke-UpdateStep 'Extract and validate package' {
     Write-Host 'Extracting update package...' -ForegroundColor Cyan
     $extract = Join-Path $work ('extracted_' + [Guid]::NewGuid().ToString('N'))
-    Expand-Archive -LiteralPath $zip -DestinationPath $extract
+    Expand-UpdatePackage $zip $extract $work
     Assert-PlainTree $extract
     $exeMatches = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Force | Where-Object { $_.Name -ieq $exeName })
-    if ($exeMatches.Count -ne 1) { throw 'ZIP must contain exactly one matching EXE.' }
-    Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) (Get-MorabaaVersion $exeMatches[0].FullName) 'actual ZIP executable'
+    if ($exeMatches.Count -ne 1) { throw 'Package must contain exactly one matching EXE.' }
+    $incoming=Get-MorabaaVersion $exeMatches[0].FullName
+    Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) $incoming 'package executable'
+    if ((ConvertTo-MorabaaReleaseVersion $incoming) -ne [version]$script:SelectedPackageTag){throw "Package version $incoming does not match $script:SelectedPackageTag."}
     $payload = $exeMatches[0].DirectoryName
     $cursor = $extract
     while ($cursor -ine $payload) {
         $entries = @(Get-ChildItem -LiteralPath $cursor -Force)
         if ($entries.Count -ne 1 -or -not $entries[0].PSIsContainer) {
-            throw 'Unexpected ZIP layout. ZIP must contain the app files at its root or in a single wrapper folder.'
+            throw 'Unexpected package layout. Package must contain the app files at its root or in a single wrapper folder.'
         }
         $cursor = $entries[0].FullName
     }
@@ -1270,7 +1314,7 @@ try {
     }
 
     Invoke-UpdateStep 'Update files (with automatic rollback)' {
-        Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) (Get-MorabaaVersion (Join-Path $payload $exeName)) 'actual ZIP executable'
+        Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) (Get-MorabaaVersion (Join-Path $payload $exeName)) 'actual package executable'
         Invoke-TransactionalUpdate $payload $root $work $configPath $payloadExes
     }
 
@@ -1294,7 +1338,7 @@ try {
     if ($backup) { Write-Host "Verified SQL backup: $backup" }
 } finally {
     if (-not $success -and $work) { Write-Host "Temporary workspace retained for troubleshooting: $work" }
-    if (-not $success -and $zip) { Write-Host "Downloaded ZIP retained for retry: $zip" }
+    if (-not $success -and $zip) { Write-Host "Downloaded package retained for retry: $zip" }
     if ($UiContext) { $UiContext.Result = $success }
     else {
         if($success){
