@@ -992,6 +992,7 @@ $tagBox.Add_DrawItem({
     param($sender,$eventArgs)
     $index=$eventArgs.Index
     $text=if($index -ge 0){[string]$sender.Items[$index]}else{[string]$sender.SelectedItem}
+    if($text.StartsWith($latestLabel)){ $text += [char]0x200F }
     $selected=($eventArgs.State -band [Windows.Forms.DrawItemState]::Selected)
     $bg=if($selected){[Drawing.Color]::FromArgb(23,54,45)}else{$surface}
     $brush=New-Object Drawing.SolidBrush($bg)
@@ -1025,7 +1026,8 @@ $releaseState=@{Running=$false;PS=$null;Job=$null}
 $releaseTimer=New-Object Windows.Forms.Timer;$releaseTimer.Interval=200
 function Set-ReleaseChoices([string[]]$Tags){
     $selected=[string]$tagBox.SelectedItem
-    $tagBox.Items.Clear();[void]$tagBox.Items.Add($latestLabel)
+    $caption=if($Tags -and $Tags[0]){"$latestLabel ($($Tags[0]))"}else{$latestLabel}
+    $tagBox.Items.Clear();[void]$tagBox.Items.Add($caption)
     foreach($tag in $Tags){if(-not [string]::IsNullOrWhiteSpace($tag) -and $tag -ne $latestLabel){[void]$tagBox.Items.Add($tag)}}
     $index=$tagBox.Items.IndexOf($selected)
     $tagBox.SelectedIndex=if($index -ge 0){$index}else{0}
@@ -1338,7 +1340,10 @@ if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Sho
     if(!(Request-UpdateStop $probe) -or !$probe.StopRequested -or (Request-UpdateStop $probe)){throw 'Stop request failed'}
     $probe.StopRequested=$false;$probe.Committed=$true
     if(Request-UpdateStop $probe){throw 'Late stop accepted'}
+    Set-ReleaseChoices @('685.1','684.5')
+    if($tagBox.SelectedItem -ne 'أحدث إصدار (685.1)'){throw 'Latest caption failed'}
     Set-ReleaseChoices @('684.5','684.4')
+    if($tagBox.SelectedItem -ne 'أحدث إصدار (684.5)'){throw 'Latest refresh failed'}
     if($tagBox.Items.Count -ne 3 -or $tagBox.SelectedIndex -ne 0){throw 'Release dropdown failed'}
     $tagBox.SelectedIndex=2
     if($tagBox.SelectedItem -ne '684.4'){throw 'Older release selection failed'}
