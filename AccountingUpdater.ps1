@@ -31,7 +31,7 @@ function Read-UpdaterInput([string]$Message, [switch]$AsSecureString) {
     $UiContext.Requests.Enqueue($request)
     try { $request.Signal.Wait(); Test-StopUpdate; return $request.Value } finally { $request.Signal.Dispose() }
 }
-function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]$Url,[string]$Path,[long]$Size,[string]$Hash) {
+function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]$Url,[string]$Path,[long]$Size,[string]$Hash,[switch]$QuietProgress) {
     Test-StopUpdate
     if ($Size -le 0 -or $Hash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid package metadata.' }
     if ((Test-Path -LiteralPath $Path) -and ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe download file.' }
@@ -89,7 +89,7 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
             $stream = $child.StandardOutput.BaseStream
             }
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            $next = 0
+            $next = if($QuietProgress){[long]::MaxValue}else{0}
             $filled = 0
             while ($true) {
                 $read = $stream.ReadAsync($buffer,$filled,($buffer.Length-$filled))
@@ -105,7 +105,7 @@ function Invoke-VerifiedTransfer([string]$Executable,[string[]]$Options,[string]
                     $filled = 0
                 }
                 if (!$read.Result) { break }
-                if ($clock.ElapsedMilliseconds -ge $next) {
+                if (!$QuietProgress -and $clock.ElapsedMilliseconds -ge $next) {
                     $next = $clock.ElapsedMilliseconds + 500
                     $done = $file.Position
                     $pct = [Math]::Min(99,[int][Math]::Floor(100.0*$done/$Size))
@@ -975,17 +975,41 @@ function Get-RarTool([string]$WorkFolder) {
         }
     }
     if(![Environment]::Is64BitOperatingSystem){throw 'Install WinRAR 7 or newer on this 32-bit PC.'}
-    $tar=Join-Path $env:SystemRoot 'System32\tar.exe'
-    if(!(Test-Path -LiteralPath $tar)){throw 'Windows tar unavailable. Install WinRAR 7 or newer.'}
     $folder=Join-Path $WorkFolder ('unrar_'+[guid]::NewGuid().ToString('N'))
     $null=New-Item -ItemType Directory -Path $folder
     $sfx=Join-Path $folder 'unrarw64.exe'
     $app=Join-Path $folder 'UnRAR.exe'
     Write-Host 'Downloading verified portable UnRAR from RARLAB...'
-    $code=Invoke-VerifiedTransfer '' @() 'https://www.rarlab.com/rar/unrarw64.exe' $sfx 724112 '45559DCBF0BD37416FEDE4EE657EE2129599DA4D0CF0C1D31D033AEB8A637CD2'
+    $expected='45559DCBF0BD37416FEDE4EE657EE2129599DA4D0CF0C1D31D033AEB8A637CD2'
+    $code=Invoke-VerifiedTransfer '' @() 'https://www.rarlab.com/rar/unrarw64.exe' $sfx 724112 $expected -QuietProgress
     if($code){throw 'Portable UnRAR download failed. Install WinRAR 7 or newer.'}
-    & $tar -xf $sfx -C $folder UnRAR.exe license.txt
-    if($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $app).Hash -ne 'D8C4830D950A7DC14E3AA3FC7FB1E97ED6DD3259CED121FEE8A13945CBB660EE'){throw 'UnRAR verification failed.'}
+    Test-StopUpdate
+    # Run only the pinned RARLAB self-extractor, never a release package.
+    $lock=[IO.File]::Open($sfx,'Open','Read','Read')
+    try{
+        if((Get-FileHash -InputStream $lock -Algorithm SHA256).Hash -ne $expected){throw 'UnRAR bootstrap verification failed.'}
+        $si=[Diagnostics.ProcessStartInfo]::new($sfx)
+        $si.UseShellExecute=$false
+        $si.WorkingDirectory=$folder
+        $si.Arguments='-s -d"'+$folder+'"'
+        $si.CreateNoWindow=$true
+        $si.WindowStyle='Hidden'
+        $si.EnvironmentVariables.Remove('MORABAA_SQL_PASSWORD')
+        $proc=[Diagnostics.Process]::Start($si)
+        try{
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            while(!$proc.WaitForExit(150)){
+                Test-StopUpdate
+                if($timer.Elapsed.TotalSeconds -gt 45){throw 'Portable UnRAR setup timed out.'}
+            }
+            if($proc.ExitCode -ne 0){throw "Portable UnRAR setup failed ($($proc.ExitCode))."}
+        }finally{
+            if(!$proc.HasExited){$proc.Kill();[void]$proc.WaitForExit(3000)}
+            $proc.Dispose()
+        }
+    }finally{$lock.Dispose()}
+    if(!(Test-Path -LiteralPath $app -PathType Leaf) -or (Get-FileHash -LiteralPath $app).Hash -ne 'D8C4830D950A7DC14E3AA3FC7FB1E97ED6DD3259CED121FEE8A13945CBB660EE'){throw 'UnRAR verification failed.'}
+    Write-Host 'Portable UnRAR ready.' -ForegroundColor Green
     return $app
 }
 function Expand-UpdatePackage([string]$Package,[string]$Destination,[string]$WorkFolder){
