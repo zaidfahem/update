@@ -666,14 +666,36 @@ function Resolve-MorabaaServerFile([string]$Root,[string]$Mode){
 
 function Get-MorabaaVersion([string]$ExePath) {
     try {
-        $info = (Get-Item -LiteralPath $ExePath -Force).VersionInfo
-        $ver = if (-not [string]::IsNullOrWhiteSpace($info.FileVersion)) { $info.FileVersion } else { $info.ProductVersion }
-        if (-not [string]::IsNullOrWhiteSpace($ver)) {
-            $clean = ($ver.Trim() -replace '[^a-zA-Z0-9._-]', '_')
-            return $clean
+        $info = (Get-Item -LiteralPath $ExePath -Force -ErrorAction Stop).VersionInfo
+    } catch { return '' }
+
+    # Some builds leave FileVersion at 1.0.0.0 but publish the release in ProductVersion.
+    $file = ([string]$info.FileVersion).Trim()
+    $product = ([string]$info.ProductVersion).Trim()
+    $fields = [ordered]@{
+        FileVersion = $file
+        ProductVersion = $product
+        FileParts = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart
+        ProductParts = '{0}.{1}.{2}.{3}' -f $info.ProductMajorPart,$info.ProductMinorPart,$info.ProductBuildPart,$info.ProductPrivatePart
+    }
+    $found = $null
+    foreach ($field in $fields.Keys) {
+        if ($fields[$field] -notmatch '^v?(7\.0\.)?([1-9][0-9]*)\.([0-9]+)(?:\+[a-zA-Z0-9._-]+)?$') { continue }
+        if (!$Matches[1] -and $Matches[2].Length -lt 3) { continue }
+        $candidate = ConvertTo-MorabaaReleaseVersion ("$($Matches[2]).$($Matches[3])")
+        if ($null -eq $candidate) { continue }
+        if ($found -and $found -ne $candidate) {
+            Write-Warning "Conflicting release metadata: $found / $candidate. Check $ExePath"
+            return "conflicting-metadata: $found / $candidate"
         }
-    } catch {}
-    return ''
+        $found = $candidate
+    }
+    if ($found) {
+        if ($file -ne "7.0.$found") { Write-Host "FileVersion '$file', verified release metadata: 7.0.$found" -ForegroundColor Cyan }
+        return "7.0.$found"
+    }
+    Write-Warning "No recognized release: FileVersion '$file', ProductVersion '$product'. Check $ExePath"
+    return "unknown: FileVersion=$file, ProductVersion=$product"
 }
 
 function Test-PrivateIPv4([System.Net.IPAddress]$Address) {
