@@ -42,15 +42,15 @@ if ($ElevationRetry -and $CredentialTicket) {
 $path = Join-Path $env:TEMP ('MorabaaUpdater_' + [Guid]::NewGuid().ToString('N') + '.ps1')
 $guiPath = $null
 try {
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/306d3fb59572f85c2de90ee2741365f38945e82c/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne '27E5D5799008A572B593D61C7219EDF84FC3044CAB10F01E652EBE2617025DB3') { throw 'Updater SHA256 verification failed. No update was started.' }
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/0577bffc83dab154f4beaf9a86ac5ea824850bbf/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne '06EC25A1A45B554514A7108505B34066D4B09AEC48AA76BCA8027D1EE7CED7E7') { throw 'Updater SHA256 verification failed. No update was started.' }
     Unblock-File -LiteralPath $path
     if ($Gui) {
         $guiPath = Join-Path $env:TEMP ('MorabaaGui_' + [Guid]::NewGuid().ToString('N') + '.ps1')
-        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/d2afbb56d36c4c502f0794ed5a3422cbbfa95149/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne '3CC607EB12E12375E11F628AB2218ABB2A1EB571AFE4C87E679C17825B367711') { throw 'GUI SHA256 verification failed. No update was started.' }
+        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/49f8e7ca15576c75477bc4d7c699d35e38d3af84/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
+        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne '9D40EA120DA0B3089BE5AC822E5760130552DBDB31B3522D180DB224FA62D24E') { throw 'GUI SHA256 verification failed. No update was started.' }
         Unblock-File -LiteralPath $guiPath
-        Write-Host 'Morabaa GUI build 2026-12-31.1' -ForegroundColor Cyan
+        Write-Host 'Morabaa GUI build 2026-12-31.2' -ForegroundColor Cyan
         & $guiPath -EnginePath $path
     } else {
         & $path -ArchiveOldFolder:$ArchiveOldFolder
