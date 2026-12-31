@@ -1616,7 +1616,13 @@ $timer.Add_Tick({
             }elseif($state.Context.Stopped){
                 [void][Windows.Forms.MessageBox]::Show($form,'تم إيقاف التحديث. إذا كان البرنامج مغلقاً، يمكنك فتحه يدوياً.','تم إيقاف العملية','OK','Information')
             }elseif($state.Context.VersionBlocked){
-                [void][Windows.Forms.MessageBox]::Show($form,('لا يمكن تثبيت إصدار أقدم من الموجود، أو تعذر التحقق من الإصدار.'+[Environment]::NewLine+$state.Context.VersionBlocked),'تم منع التحديث','OK','Warning')
+                $detail=[string]$state.Context.VersionBlocked
+                $why=if($detail -like '*unknown:*' -or $detail -like '*Cannot determine*'){
+                    'تعذّر تحديد الإصدار. تأكّد من مسار المربع وافتح خصائص Morabaa 7.exe ثم التفاصيل لمراجعة إصدار الملف وإصدار المنتج.'
+                }elseif($detail -like '*Downgrade blocked*'){'الإصدار المختار أقدم من المثبّت. اختر إصداراً مساوياً أو أحدث.'}
+                else{'تعذّر التحقق من الإصدار.'}
+                if($detail -like '*conflicting-metadata*'){$why='أرقام الإصدار داخل الملف مختلفة. راجع خصائص الملف قبل التحديث.'}
+                [void][Windows.Forms.MessageBox]::Show($form,($why+[Environment]::NewLine+$detail),'تم منع التحديث','OK','Warning')
             }
         }
     } catch {Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
