@@ -1507,6 +1507,25 @@ function Show-MorabaaServerPicker([string[]]$Choices,[string]$FilePath,[switch]$
 
 function Handle-Request($request) {
     $msg=[string]$request.Message
+    if($msg.StartsWith('Enter the CURRENT version shown inside Morabaa') -or $msg.StartsWith('Confirm current Morabaa version ')){
+        $request.Value=''
+        try{
+            if($msg -match '^Confirm current Morabaa version ([0-9.]+) '){
+                $prompt="هل هذا إصدار المربع المثبّت حالياً على هذا الجهاز؟`r`n$($Matches[1])`r`nالرقم اللي تكتبه يحدد إذا كان التحديث مسموح. اضغط لا لتصحيحه."
+                if([Windows.Forms.MessageBox]::Show($form,$prompt,'تأكيد الإصدار الحالي','YesNo','Warning','Button2') -eq 'Yes'){$request.Value='YES'}
+            }else{
+                $hint='ويندوز يعرض 1.0.0.0. اكتب الإصدار الحالي الظاهر داخل المربع، مو رقم التحديث. إذا ما تعرفه اضغط إلغاء.'
+                while($true){
+                    $typed=New-InputDialog 'إصدار المربع المثبّت حالياً' $hint $false
+                    if([string]::IsNullOrWhiteSpace($typed)){break}
+                    if($typed.Trim() -match '^(?:7\.0\.)?[1-9][0-9]{2,4}\.[0-9]{1,5}$'){$request.Value=$typed.Trim();break}
+                    $hint='اكتب رقم البناء والمراجعة مفصولين بنقطة كما يظهران داخل المربع. لا تستخدم 1.0.0.0.'
+                }
+            }
+        }catch{Add-Log $_.Exception.Message ([Drawing.Color]::LightCoral)}
+        finally{$request.Signal.Set()}
+        return
+    }
     if($msg -eq 'ChooseLocalMorabaa'){
         $request.Value='0'
         try{$request.Value=Show-MorabaaServerPicker $request.Choices $request.FilePath}
