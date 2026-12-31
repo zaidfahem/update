@@ -698,6 +698,40 @@ function Get-MorabaaVersion([string]$ExePath) {
     return "unknown: FileVersion=$file, ProductVersion=$product"
 }
 
+# Never use an operator-supplied version for the downloaded package.
+$script:LegacyInstall=$null
+function Get-InstalledRelease([string]$Path) {
+    if ($script:LegacyInstall) {
+        if ($Path -ine $script:LegacyInstall.Path -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $script:LegacyInstall.Hash) {
+            throw 'Installed executable changed since the version was confirmed. Restart updater.'
+        }
+        return $script:LegacyInstall.Version
+    }
+    $detected=Get-MorabaaVersion $Path
+    if ($detected -ne 'unknown: FileVersion=1.0.0.0, ProductVersion=1.0.0.0') { return $detected }
+    $digest=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    Write-Host "Legacy version metadata (1.0.0.0): $Path" -ForegroundColor Yellow
+    while ($true) {
+        $answer=([string](Read-UpdaterInput 'Enter the CURRENT version shown inside Morabaa, not the update version (blank cancels)')).Trim()
+        if (!$answer -or $answer -eq '0') {
+            $err=[OperationCanceledException]::new('Installed version not confirmed. Update cancelled.')
+            $err.Data['OperatorStop']=$true
+            throw $err
+        }
+        if ($answer -notmatch '^(?:7\.0\.)?[1-9][0-9]{2,4}\.[0-9]{1,5}$') {
+            Write-Warning 'Enter the build and revision as NNN.N or 7.0.NNN.N.'
+            continue
+        }
+        $v=ConvertTo-MorabaaReleaseVersion $answer
+        if (!$v) { continue }
+        $confirmed=Read-UpdaterInput "Confirm current Morabaa version 7.0.$v (YES to confirm)"
+        if ($confirmed -ne 'YES') { continue }
+        $script:LegacyInstall=@{Path=$Path;Hash=$digest;Version="7.0.$v"}
+        Write-Host "Operator-confirmed installed version for this run: 7.0.$v" -ForegroundColor Yellow
+        return Get-InstalledRelease $Path
+    }
+}
+
 function Test-PrivateIPv4([System.Net.IPAddress]$Address) {
     if ($Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
     $b = $Address.GetAddressBytes()
@@ -987,7 +1021,7 @@ function Get-UpdatePackage([string]$WorkFolder, [string]$Mode, [string]$InstallR
     $tag = Select-UpdateReleaseTag $available
     if (!$tag) { $tag = $available[0] }
     if (!$script:DirectPackages.ContainsKey($tag)) { throw "Release $tag unavailable. Refresh the list." }
-    $installedVersion = Get-MorabaaVersion (Join-Path $InstallRoot 'Morabaa 7.exe')
+    $installedVersion = Get-InstalledRelease (Join-Path $InstallRoot 'Morabaa 7.exe')
     Assert-MorabaaNotOlder $installedVersion $tag 'selected release'
     Write-Host "Version check: installed $installedVersion; selected $tag" -ForegroundColor Cyan
     $item=$script:DirectPackages[$tag]
@@ -1271,6 +1305,8 @@ try {
         $selectedMode
     }
 
+    $script:LegacyInstall=$null
+    $null=Get-InstalledRelease $exePath
     Invoke-UpdateStep 'Verify SQL server file' { Resolve-MorabaaServerFile $root $mode }
     $work = Invoke-UpdateStep 'Create temporary workspace' {
         $folder = Join-Path ([IO.Path]::GetTempPath()) ('AccountingUpdate_' + [Guid]::NewGuid().ToString('N'))
@@ -1287,7 +1323,7 @@ try {
     $exeMatches = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Force | Where-Object { $_.Name -ieq $exeName })
     if ($exeMatches.Count -ne 1) { throw 'Package must contain exactly one matching EXE.' }
     $incoming=Get-MorabaaVersion $exeMatches[0].FullName
-    Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) $incoming 'package executable'
+    Assert-MorabaaNotOlder (Get-InstalledRelease $exePath) $incoming 'package executable'
     if ((ConvertTo-MorabaaReleaseVersion $incoming) -ne [version]$script:SelectedPackageTag){throw "Package version $incoming does not match $script:SelectedPackageTag."}
     $payload = $exeMatches[0].DirectoryName
     $cursor = $extract
@@ -1311,7 +1347,7 @@ try {
     }
 
     if ($mode -eq 'MAIN') {
-        $appVersion = Get-MorabaaVersion $exePath
+        $appVersion = Get-InstalledRelease $exePath
         if ($appVersion) {
             Write-Host "Detected current Morabaa version: $appVersion" -ForegroundColor Cyan
         }
@@ -1336,7 +1372,7 @@ try {
     }
 
     Invoke-UpdateStep 'Update files (with automatic rollback)' {
-        Assert-MorabaaNotOlder (Get-MorabaaVersion $exePath) (Get-MorabaaVersion (Join-Path $payload $exeName)) 'actual package executable'
+        Assert-MorabaaNotOlder (Get-InstalledRelease $exePath) (Get-MorabaaVersion (Join-Path $payload $exeName)) 'actual package executable'
         Invoke-TransactionalUpdate $payload $root $work $configPath $payloadExes
     }
 
