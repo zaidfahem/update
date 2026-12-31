@@ -42,15 +42,15 @@ if ($ElevationRetry -and $CredentialTicket) {
 $path = Join-Path $env:TEMP ('MorabaaUpdater_' + [Guid]::NewGuid().ToString('N') + '.ps1')
 $guiPath = $null
 try {
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/0577bffc83dab154f4beaf9a86ac5ea824850bbf/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne '06EC25A1A45B554514A7108505B34066D4B09AEC48AA76BCA8027D1EE7CED7E7') { throw 'Updater SHA256 verification failed. No update was started.' }
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/cc6442f4976140a10e33541a553786ddcfda9a5e/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne 'A3953385C203A84BB80B2CFF620BE881011084F75E80AB174E2CA4037EAD88D7') { throw 'Updater SHA256 verification failed. No update was started.' }
     Unblock-File -LiteralPath $path
     if ($Gui) {
         $guiPath = Join-Path $env:TEMP ('MorabaaGui_' + [Guid]::NewGuid().ToString('N') + '.ps1')
         Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/49f8e7ca15576c75477bc4d7c699d35e38d3af84/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
         if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne '9D40EA120DA0B3089BE5AC822E5760130552DBDB31B3522D180DB224FA62D24E') { throw 'GUI SHA256 verification failed. No update was started.' }
         Unblock-File -LiteralPath $guiPath
-        Write-Host 'Morabaa GUI build 2026-12-31.2' -ForegroundColor Cyan
+        Write-Host 'Morabaa GUI build 2026-12-31.3' -ForegroundColor Cyan
         & $guiPath -EnginePath $path
     } else {
         & $path -ArchiveOldFolder:$ArchiveOldFolder
