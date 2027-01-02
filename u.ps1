@@ -20,7 +20,9 @@ if (-not $isAdmin) {
             try { [IO.File]::WriteAllText($ticket,($secure | ConvertFrom-SecureString)) } finally { $secure.Dispose() }
             $options += ' -CredentialTicket ' + $id
         }
-        $child = Start-Process -FilePath $shell -ArgumentList $options -Verb RunAs -Wait -PassThru -ErrorAction Stop
+        $child = Start-Process -FilePath $shell -ArgumentList $options -Verb RunAs -PassThru -ErrorAction Stop
+        # Wait only for the elevated launcher, not the independent GUI.
+        $child.WaitForExit()
         if ($child.ExitCode -ne 0) { throw "Elevated launcher exited with code $($child.ExitCode)." }
     } catch {
         $cause=$_.Exception.GetBaseException()
@@ -43,15 +45,43 @@ $path = Join-Path $env:TEMP ('MorabaaUpdater_' + [Guid]::NewGuid().ToString('N')
 $guiPath = $null
 try {
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/4b7fa4bc3f66ade3d388b6f0297bb101672cb3c1/AccountingUpdater.ps1' -OutFile $path -UseBasicParsing
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne '41FABB1A0C2F41A08F82AF7983567CBF5940825FAA3F1E09C504162521D5CCC5') { throw 'Updater SHA256 verification failed. No update was started.' }
+    $engineHash='41FABB1A0C2F41A08F82AF7983567CBF5940825FAA3F1E09C504162521D5CCC5'
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $engineHash) { throw 'Updater SHA256 verification failed. No update was started.' }
     Unblock-File -LiteralPath $path
     if ($Gui) {
         $guiPath = Join-Path $env:TEMP ('MorabaaGui_' + [Guid]::NewGuid().ToString('N') + '.ps1')
         Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/bf883b60921547c8e6a3bebd2f21e15758fff88f/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne '38C576E9166ED69BA1D8C720F0C4CDC790D7FF81701A3E1B3AEC9B7431F8D669') { throw 'GUI SHA256 verification failed. No update was started.' }
+        $guiHash='38C576E9166ED69BA1D8C720F0C4CDC790D7FF81701A3E1B3AEC9B7431F8D669'
+        if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne $guiHash) { throw 'GUI SHA256 verification failed. No update was started.' }
         Unblock-File -LiteralPath $guiPath
-        Write-Host 'Morabaa GUI build 2027-01-02.2' -ForegroundColor Cyan
-        & $guiPath -EnginePath $path
+        Write-Host 'Morabaa GUI build 2027-01-02.3' -ForegroundColor Cyan
+        # Transfer ownership of both verified files to a dedicated STA process.
+        # Only generated ASCII leaf names enter the command. No user paths or credentials.
+        $run = {
+            $ErrorActionPreference='Stop'
+            $guiFile=Join-Path $env:TEMP 'GUI_LEAF'
+            $engineFile=Join-Path $env:TEMP 'ENGINE_LEAF'
+            try {
+                if ((Get-FileHash -LiteralPath $guiFile -Algorithm SHA256).Hash -ne 'GUI_HASH' -or
+                    (Get-FileHash -LiteralPath $engineFile -Algorithm SHA256).Hash -ne 'ENGINE_HASH') {
+                    throw 'Updater files changed before startup.'
+                }
+                & $guiFile -EnginePath $engineFile
+            } catch {
+                Add-Type -AssemblyName System.Windows.Forms
+                [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Morabaa 7 Updater','OK','Error')
+            } finally {
+                Remove-Item -LiteralPath $engineFile,$guiFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $command=$run.ToString().Replace('GUI_LEAF',[IO.Path]::GetFileName($guiPath)).Replace('ENGINE_LEAF',[IO.Path]::GetFileName($path))
+        $command=$command.Replace('GUI_HASH',$guiHash).Replace('ENGINE_HASH',$engineHash)
+        $shell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $argsGui='-NoProfile -STA -ExecutionPolicy RemoteSigned -Command "' + $command + '"'
+        $hostProcess=Start-Process -FilePath $shell -ArgumentList $argsGui -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $guiPath=$null
+        $path=$null
+        $hostProcess.Dispose()
     } else {
         & $path -ArchiveOldFolder:$ArchiveOldFolder
     }
