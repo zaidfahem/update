@@ -1378,10 +1378,10 @@ function Set-ReleaseChoices([string[]]$Tags){
     $selected=[string]$tagBox.SelectedItem
     $caption=if($Tags -and $Tags[0]){"$latestLabel ($($Tags[0]))"}else{$latestLabel}
     $tagBox.Items.Clear();[void]$tagBox.Items.Add($caption)
-    foreach($tag in $Tags){if(-not [string]::IsNullOrWhiteSpace($tag) -and $tag -ne $latestLabel){[void]$tagBox.Items.Add($tag)}}
+    foreach($tag in $Tags){if(-not [string]::IsNullOrWhiteSpace($tag) -and $tag -ne $latestLabel -and $tag -ne $Tags[0] -and !$tagBox.Items.Contains($tag)){[void]$tagBox.Items.Add($tag)}}
     $index=$tagBox.Items.IndexOf($selected)
     $tagBox.SelectedIndex=if($index -ge 0){$index}else{0}
-    $releaseStatus.Text="الإصدارات المتوفرة: $($tagBox.Items.Count-1)";$releaseStatus.ForeColor=$muted
+    $releaseStatus.Text="الإصدارات المتوفرة: $([int]($tagBox.Items.Count - [int]($caption -eq $latestLabel)))";$releaseStatus.ForeColor=$muted
 }
 function Start-ReleaseRefresh {
     if($state.Running -or $releaseState.Running){return}
@@ -1720,12 +1720,16 @@ if($SmokeTest){Initialize-LinkType;foreach($m in @("Main","Branch","Check")){Sho
     if(!(Request-UpdateStop $probe) -or !$probe.StopRequested -or (Request-UpdateStop $probe)){throw 'Stop request failed'}
     $probe.StopRequested=$false;$probe.Committed=$true
     if(Request-UpdateStop $probe){throw 'Late stop accepted'}
+    Set-ReleaseChoices @('684.5','685.1 (تجريبي)','683.5','677.5')
+    if($tagBox.Items.Count -ne 4 -or $tagBox.Items.Contains('684.5') -or $tagBox.Items[1] -ne '685.1 (تجريبي)' -or $releaseStatus.Text -notmatch '4$'){throw 'Duplicate latest or missing beta'}
+    Set-ReleaseChoices @('685.1')
+    if($tagBox.Items.Count -ne 1 -or $tagBox.SelectedIndex -ne 0){throw 'Single release failed'}
     Set-ReleaseChoices @('685.1','684.5')
     if($tagBox.SelectedItem -ne 'أحدث إصدار (685.1)'){throw 'Latest caption failed'}
     Set-ReleaseChoices @('684.5','684.4')
     if($tagBox.SelectedItem -ne 'أحدث إصدار (684.5)'){throw 'Latest refresh failed'}
-    if($tagBox.Items.Count -ne 3 -or $tagBox.SelectedIndex -ne 0){throw 'Release dropdown failed'}
-    $tagBox.SelectedIndex=2
+    if($tagBox.Items.Count -ne 2 -or $tagBox.SelectedIndex -ne 0){throw 'Release dropdown failed'}
+    $tagBox.SelectedIndex=1
     if($tagBox.SelectedItem -ne '684.4'){throw 'Older release selection failed'}
     $tagBox.SelectedIndex=1
     Show-EngineMessage 'STEP: Download and verify update'
