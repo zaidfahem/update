@@ -1,6 +1,6 @@
 # Morabaa 7 updater launcher. Downloads pinned revisions and verifies SHA-256.
 [CmdletBinding()]
-param([switch]$Gui, [switch]$ArchiveOldFolder, [switch]$ElevationRetry, [ValidatePattern('^[a-f0-9]{32}$')][string]$CredentialTicket)
+param([switch]$Gui, [switch]$KeepTerminal, [switch]$ArchiveOldFolder, [switch]$ElevationRetry, [ValidatePattern('^[a-f0-9]{32}$')][string]$CredentialTicket)
 $ErrorActionPreference = 'Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
@@ -31,6 +31,7 @@ if (-not $isAdmin) {
     } finally {
         if ($ticket) { Remove-Item -LiteralPath $ticket -Force -ErrorAction SilentlyContinue }
     }
+    if ($Gui -and !$KeepTerminal -and $Host.Name -eq 'ConsoleHost') { $Host.SetShouldExit(0) }
     return
 }
 $previousCredential=$env:MORABAA_SQL_PASSWORD
@@ -50,11 +51,11 @@ try {
     Unblock-File -LiteralPath $path
     if ($Gui) {
         $guiPath = Join-Path $env:TEMP ('MorabaaGui_' + [Guid]::NewGuid().ToString('N') + '.ps1')
-        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/bf883b60921547c8e6a3bebd2f21e15758fff88f/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
-        $guiHash='38C576E9166ED69BA1D8C720F0C4CDC790D7FF81701A3E1B3AEC9B7431F8D669'
+        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/zaidfahem/update/4b1f092c8902ef05d9341c0044cd5c604618b336/MorabaaUpdaterGui.ps1' -OutFile $guiPath -UseBasicParsing
+        $guiHash='09B3F937AA1917F129A8815F22C70429B5208039704256AA5D4F9AE33C8CBB54'
         if ((Get-FileHash -LiteralPath $guiPath -Algorithm SHA256).Hash -ne $guiHash) { throw 'GUI SHA256 verification failed. No update was started.' }
         Unblock-File -LiteralPath $guiPath
-        Write-Host 'Morabaa GUI build 2027-01-02.3' -ForegroundColor Cyan
+        Write-Host 'Morabaa GUI build 2027-01-02.4' -ForegroundColor Cyan
         # Transfer ownership of both verified files to a dedicated STA process.
         # Only generated ASCII leaf names enter the command. No user paths or credentials.
         $run = {
@@ -66,7 +67,9 @@ try {
                     (Get-FileHash -LiteralPath $engineFile -Algorithm SHA256).Hash -ne 'ENGINE_HASH') {
                     throw 'Updater files changed before startup.'
                 }
-                & $guiFile -EnginePath $engineFile
+                $signal=[Threading.EventWaitHandle]::OpenExisting('READY_EVENT')
+                try { & $guiFile -EnginePath $engineFile -ReadySignal $signal }
+                finally { $signal.Dispose() }
             } catch {
                 Add-Type -AssemblyName System.Windows.Forms
                 [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Morabaa 7 Updater','OK','Error')
@@ -78,10 +81,22 @@ try {
         $command=$command.Replace('GUI_HASH',$guiHash).Replace('ENGINE_HASH',$engineHash)
         $shell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $argsGui='-NoProfile -STA -ExecutionPolicy RemoteSigned -Command "' + $command + '"'
+        $readyName='Local\MorabaaGuiReady_'+[guid]::NewGuid().ToString('N')
+        $ready=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$readyName)
+        $argsGui=$argsGui.Replace('READY_EVENT',$readyName)
+        try {
         $hostProcess=Start-Process -FilePath $shell -ArgumentList $argsGui -WindowStyle Hidden -PassThru -ErrorAction Stop
         $guiPath=$null
         $path=$null
-        $hostProcess.Dispose()
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        try {
+            while (!$ready.WaitOne(100)) {
+                if ($hostProcess.HasExited) { throw 'Updater closed before showing the login window.' }
+                if ($watch.Elapsed.TotalSeconds -ge 60) { throw 'Login window not confirmed after 60 seconds. Check for an updater window before retrying.' }
+            }
+        } finally { $hostProcess.Dispose() }
+        } finally { $ready.Dispose() }
+        if (!$KeepTerminal -and $Host.Name -eq 'ConsoleHost') { $Host.SetShouldExit(0) }
     } else {
         & $path -ArchiveOldFolder:$ArchiveOldFolder
     }
