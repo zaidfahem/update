@@ -950,7 +950,9 @@ function Assert-MorabaaNotOlder([string]$Installed, [string]$Target, [string]$So
     }
 }
 
-function Get-AvailableReleaseTags {
+function Get-AvailableReleaseTags([switch]$Display) {
+    $script:ExperimentalTags=@{}
+    $pinned=$null
     $uri='https://raw.githubusercontent.com/zaidfahem/update/main/downloads.json'
     $manifest=Invoke-RestMethod -Uri $uri -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
     if($manifest -is [string]){$manifest=ConvertFrom-Json -InputObject $manifest -ErrorAction Stop}
@@ -960,10 +962,25 @@ function Get-AvailableReleaseTags {
         $item=$prop.Value
         if($key -notmatch '^\d+\.\d+$' -or !(ConvertTo-MorabaaReleaseVersion $key)){throw "Invalid release: $key"}
         if($item.url -notmatch '^https://[^\s"?#]+\.(rar|zip)(\?[^\s"#]*)?$' -or [long]$item.size -le 0 -or $item.sha256 -notmatch '^[0-9a-f]{64}$'){throw "Invalid download metadata: $key"}
+        foreach($flag in 'latest','experimental'){
+            if($item.PSObject.Properties[$flag] -and $item.$flag -isnot [bool]){throw "Invalid $flag flag for $key"}
+        }
+        if($item.PSObject.Properties['experimental'] -and $item.experimental){$script:ExperimentalTags[$key]=$true}
+        if($item.PSObject.Properties['latest'] -and $item.latest){
+            if($pinned -or $script:ExperimentalTags[$key]){throw 'Invalid latest release designation.'}
+            $pinned=$key
+        }
         $script:DirectPackages[$key]=$item
     }
     if(!$script:DirectPackages.Count){throw 'Empty downloads.json'}
-    $script:DirectPackages.Keys | Sort-Object {[version]$_} -Descending
+    $ordered=@($script:DirectPackages.Keys | Sort-Object {[version]$_} -Descending)
+    if(!$pinned){$pinned=$ordered | Where-Object {!$script:ExperimentalTags[$_]} | Select-Object -First 1}
+    if(!$pinned){throw 'No stable release available.'}
+    $pinned
+    foreach($key in $ordered){
+        if($key -eq $pinned){continue}
+        if($Display -and $script:ExperimentalTags[$key]){"$key [Beta]"}else{$key}
+    }
 }
 function Get-RarTool([string]$WorkFolder) {
     foreach($base in @($env:ProgramW6432,$env:ProgramFiles,[Environment]::GetFolderPath('ProgramFilesX86'))){
@@ -1033,11 +1050,11 @@ function Select-UpdateReleaseTag([string[]]$tags) {
     if($UiContext){return [string]$UiContext.SelectedRelease}
     if($tags.Count -eq 0){throw 'No verified numeric releases available.'}
     Write-Host 'Available releases:' -ForegroundColor Cyan
-    for($i=0;$i -lt $tags.Count;$i++){Write-Host ("  {0}. {1}" -f ($i+1),$tags[$i])}
+    for($i=0;$i -lt $tags.Count;$i++){Write-Host ("  {0}. {1}" -f ($i+1),($tags[$i]+$(if($script:ExperimentalTags[$tags[$i]]){" [Beta]"})))}
     $choice=(Read-UpdaterInput 'Select release number (Enter = latest)').Trim()
     if($choice -eq ''){return $tags[0]}
     $index=0
-    if(-not [int]::TryParse($choice,[ref]$index) -or $index -lt 1 -or $index -gt $tags.Count){throw 'Choose a number from the release list or press Enter for the highest verified version.'}
+    if(-not [int]::TryParse($choice,[ref]$index) -or $index -lt 1 -or $index -gt $tags.Count){throw 'Choose a number from the release list or press Enter for the latest stable version.'}
     return $tags[$index-1]
 }
 function Get-UpdatePackage([string]$WorkFolder, [string]$Mode, [string]$InstallRoot) {
@@ -1045,6 +1062,11 @@ function Get-UpdatePackage([string]$WorkFolder, [string]$Mode, [string]$InstallR
     $tag = Select-UpdateReleaseTag $available
     if (!$tag) { $tag = $available[0] }
     if (!$script:DirectPackages.ContainsKey($tag)) { throw "Release $tag unavailable. Refresh the list." }
+    if($script:ExperimentalTags[$tag]){
+        if($UiContext){
+            if($UiContext.ExperimentalApproved -ne $tag){throw 'Release changed to beta. Refresh and confirm selection.'}
+        }elseif((Read-UpdaterInput "Experimental release $tag. Type YES to continue") -ne 'YES'){throw 'Beta installation not confirmed.'}
+    }
     $installedVersion = Get-InstalledRelease (Join-Path $InstallRoot 'Morabaa 7.exe')
     Assert-MorabaaNotOlder $installedVersion $tag 'selected release'
     Write-Host "Version check: installed $installedVersion; selected $tag" -ForegroundColor Cyan
