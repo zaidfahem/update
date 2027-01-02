@@ -1394,7 +1394,7 @@ function Start-ReleaseRefresh {
         $fn=$ast.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in @('ConvertTo-MorabaaReleaseVersion','Get-AvailableReleaseTags')},$false)
         if($fn.Count -ne 2){throw 'Release list functions are missing.'}
         $source=($fn | ForEach-Object {$_.Extent.Text}) -join [Environment]::NewLine
-        $null=$ps.AddScript($source+[Environment]::NewLine+'Get-AvailableReleaseTags')
+        $null=$ps.AddScript($source+[Environment]::NewLine+'Get-AvailableReleaseTags -Display')
         $releaseState.PS=$ps;$releaseState.Job=$ps.BeginInvoke();$releaseState.Running=$true
         $refreshReleases.Enabled=$false;$start.Enabled=$false;$releaseStatus.Text='جاري جلب الإصدارات...'
         $releaseTimer.Start()
@@ -1408,7 +1408,7 @@ $releaseTimer.Add_Tick({
     try{
         $result=@($releaseState.PS.EndInvoke($releaseState.Job) | ForEach-Object {[string]$_})
         if($releaseState.PS.HadErrors){throw 'Cannot read downloads.json.'}
-        Set-ReleaseChoices $result
+        Set-ReleaseChoices @($result | ForEach-Object {$_ -replace ' \[Beta\]$',' (تجريبي)'})
     }catch{$releaseStatus.Text='تعذر جلب القائمة — أعد المحاولة';$releaseStatus.ForeColor=[Drawing.Color]::Gold}
     finally{
         $releaseState.PS.Dispose();$releaseState.PS=$null;$releaseState.Running=$false
@@ -1652,14 +1652,19 @@ $start.Add_Click({
     if($mainRadio.Checked -eq $branchRadio.Checked){return}
     $isMain=$mainRadio.Checked
     $archiveRequested=($isMain -and $archiveOption.Checked)
+    $approvedBeta=''
+    if($tagBox.SelectedIndex -gt 0 -and [string]$tagBox.SelectedItem -match '^([0-9]+\.[0-9]+) \(تجريبي\)$'){
+        $approvedBeta=$Matches[1]
+        if([Windows.Forms.MessageBox]::Show($form,"الإصدار $approvedBeta تجريبي وقد يحتوي على أخطاء. هل تريد تثبيته؟",'إصدار تجريبي','YesNo','Warning','Button2') -ne 'Yes'){return}
+    }
     $selectedType=if($isMain){'رئيسية — بكب SQL وتحديث الملفات'}else{'فرعية — تحديث الملفات فقط'}
     $answer=[Windows.Forms.MessageBox]::Show($form,($selectedType+[Environment]::NewLine+'هل حفظت العمل على هذا الجهاز وأغلقت البرنامج بكل الفرعيات المرتبطة؟ سيُغلق البرنامج إجبارياً إذا بقي مفتوحاً بعد ٣ ثوانٍ.'),'تأكيد بدء التحديث','YesNo','Question')
     if($answer -ne 'Yes'){return}
     $log.Clear();$phaseBar.Value=0;$downloadBar.Value=0;$downloadLabel.Text='التحميل: —';$speedLabel.Text='السرعة: —';$etaLabel.Text='المتبقي: —'
     $presets=@{}
     $presets['PC Type: Press Enter for MAIN, or type 0 for BRANCH']=if($isMain){''}else{'0'}
-    $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{[string]$tagBox.SelectedItem}
-    $context=[hashtable]::Synchronized(@{Presets=$presets;StopRequested=$false;Stopped=$false;Committed=$false;RecoveryError=$null;WorkSaved=$true;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
+    $presets['Release tag (e.g. 684.5; Enter for latest)']=if($tagBox.SelectedIndex -le 0){''}else{([string]$tagBox.SelectedItem -split ' ')[0]}
+    $context=[hashtable]::Synchronized(@{Presets=$presets;StopRequested=$false;Stopped=$false;Committed=$false;RecoveryError=$null;WorkSaved=$true;MainSelected=$isMain;ArchiveOldFolder=$archiveRequested;ExperimentalApproved=$approvedBeta;SelectedRelease=$presets['Release tag (e.g. 684.5; Enter for latest)'];InstallPath=$pathBox.Text.Trim();ManualPath=(-not [string]::IsNullOrWhiteSpace($pathBox.Text));Requests=(New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]');Result=$null;ArchiveWarning=$false;VersionBlocked=$null})
     $ps=[PowerShell]::Create()
     try{
         $null=$ps.AddCommand($EnginePath).AddParameter('UiContext',$context)
