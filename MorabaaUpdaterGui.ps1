@@ -1,6 +1,6 @@
 ﻿# Morabaa 7 optional Windows Forms front end. Run with a verified engine file.
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$EnginePath,[switch]$SmokeTest)
+param([Parameter(Mandatory=$true)][string]$EnginePath,[switch]$SmokeTest,[Threading.EventWaitHandle]$ReadySignal)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -218,6 +218,7 @@ function New-InputDialog([string]$title,[string]$message,[bool]$secret,[bool]$ga
     $d.AcceptButton=$ok;$d.CancelButton=$cancel
     $d.ActiveControl=$entryBox
     if($gate){$d.TopMost=$true}
+    if($gate -and $ReadySignal){$d.Add_Shown({[void]$ReadySignal.Set()})}
     $d.EntryBox=$entryBox
     Apply-DpiLayout $d
     try {
